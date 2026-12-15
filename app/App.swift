@@ -1,0 +1,242 @@
+// Video DJ (Mantra): a music video is cut by playing it. The song runs, every angle runs under it, the pads of the
+// Hercules DJControl Mix Ultra (or the keys 1-8) cut between them, section by section, take by take.
+// The name of the app lives in this one line and in build.sh / Info.plist (APP).
+import AppKit
+import AVFoundation
+import UniformTypeIdentifiers
+
+let VERSION = 1
+let APP_NAME = "Video DJ (Mantra)"
+
+@main
+final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
+    var window: NSWindow!
+    var settings: NSWindow?
+    let session = Session()
+    var root: RootView!
+    var builder: Process?
+    var testTimer: Timer?
+    var test: TestRun?
+
+    static func main() { let app = NSApplication.shared; let d = AppDelegate(); app.delegate = d; app.setActivationPolicy(.regular); app.run() }
+
+    func applicationDidFinishLaunching(_ n: Notification) {
+        let args = CommandLine.arguments
+        let testing = args.contains("--test")
+        session.start()
+        window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1600, height: 980),
+                          styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView], backing: .buffered, defer: false)
+        window.title = APP_NAME
+        window.titleVisibility = .hidden
+        window.titlebarAppearsTransparent = true
+        window.minSize = NSSize(width: 1180, height: 760)
+        window.appearance = NSAppearance(named: .darkAqua)
+        window.backgroundColor = Theme.bg
+        root = RootView(session: session)
+        root.onSettings = { [weak self] in self?.openSettings() }
+        window.contentView = root
+        window.delegate = self
+        if testing { window.setFrame(NSRect(x: 40, y: 40, width: 1720, height: 1040), display: false) } else { window.setFrameAutosaveName("VideoDJMain"); if window.frame.width < 1180 { window.center() } }
+        buildMenu()
+        enforceOneTitle()
+        if testing {
+            // a test never takes the front, never makes a sound, and drives the same step as the screen does
+            session.engine.volume = 0
+            window.orderBack(nil)
+            if let i = args.firstIndex(of: "--test"), i + 1 < args.count { test = TestRun(app: self, script: URL(fileURLWithPath: args[i + 1])) }
+            test?.start()
+        } else {
+            window.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
+            window.makeFirstResponder(root)
+            if let i = args.firstIndex(of: "--open"), i + 1 < args.count { open(URL(fileURLWithPath: args[i + 1])) }
+            else if let last = UserDefaults.standard.string(forKey: "lastProject"), FileManager.default.fileExists(atPath: last) { open(URL(fileURLWithPath: last)) }
+            Updater.checkAtStart()
+        }
+    }
+
+    func applicationShouldTerminateAfterLastWindowClosed(_ s: NSApplication) -> Bool { true }
+    func applicationWillTerminate(_ n: Notification) {
+        if session.doc.candidate != nil { session.doc.endTake() }
+        session.midi.allOff()
+        builder?.terminate()
+    }
+    func application(_ sender: NSApplication, openFile filename: String) -> Bool { open(URL(fileURLWithPath: filename)); return true }
+    /// One title only (MANTRA_MANIFEST one-title-only.md)
+    func enforceOneTitle() { window?.titleVisibility = .hidden; settings?.titleVisibility = .hidden }
+    func windowDidBecomeKey(_ n: Notification) { enforceOneTitle() }
+    func windowDidResize(_ n: Notification) { enforceOneTitle() }
+    func windowDidEnterFullScreen(_ n: Notification) { enforceOneTitle() }
+    func windowDidExitFullScreen(_ n: Notification) { enforceOneTitle() }
+
+    func buildMenu() {
+        let menu = NSMenu()
+        func top(_ title: String) -> NSMenu { let it = NSMenuItem(); menu.addItem(it); let m = NSMenu(title: title); it.submenu = m; return m }
+        func add(_ m: NSMenu, _ t: String, _ sel: Selector, _ key: String = "", shift: Bool = false) {
+            let it = m.addItem(withTitle: t, action: sel, keyEquivalent: key); it.target = self
+            if shift { it.keyEquivalentModifierMask = [.command, .shift] }
+        }
+        let a = top(APP_NAME)
+        add(a, "Settings…", #selector(openSettings), ",")
+        add(a, "Check for Updates…", #selector(checkUpdates))
+        a.addItem(.separator())
+        a.addItem(withTitle: "Quit \(APP_NAME)", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        let f = top("File")
+        add(f, "Open…", #selector(openPanel), "o")
+        add(f, "New from a Song and Video Files…", #selector(newByHand), "n")
+        f.addItem(.separator())
+        add(f, "Bring in an Edit…", #selector(importEdit))
+        add(f, "Make Proxies", #selector(makeProxies))
+        let e = top("Edit")
+        add(e, "Undo", #selector(undo), "z")
+        add(e, "Redo", #selector(redo), "z", shift: true)
+        let v = top("View")
+        add(v, "Controller or Takes", #selector(toggleController), "k")
+        add(v, "Open or Close the Angles", #selector(toggleLanes), "l")
+        NSApp.mainMenu = menu
+    }
+    @objc func undo() { session.undo() }
+    @objc func redo() { session.redo() }
+    @objc func toggleController() { session.showController.toggle(); root.needsLayout = true; session.notify() }
+    @objc func toggleLanes() { session.lanesOpen.toggle(); session.notify() }
+    @objc func checkUpdates() { Updater.checkAtStart(delay: 0, manual: true) }
+
+    // MARK: projects
+
+    @objc func openPanel() {
+        let p = NSOpenPanel()
+        p.allowsMultipleSelection = false; p.canChooseDirectories = false
+        p.message = "Choose the angles file of the project (….angles.json)"
+        p.directoryURL = Doc.projectsRoot()
+        guard p.runModal() == .OK, let u = p.url else { return }
+        open(u)
+    }
+
+    @discardableResult
+    func open(_ url: URL) -> String {
+        do {
+            let p = try Project.read(anglesFile: url)
+            session.stop()
+            try session.doc.open(project: p)
+            session.selected = -1; session.next = -1
+            UserDefaults.standard.set(url.path, forKey: "lastProject")
+            root.projectChanged()
+            return loadProxies(buildIfMissing: test == nil)
+        } catch {
+            let msg = "This project cannot be opened: \(error.localizedDescription)"
+            if test == nil { let a = NSAlert(); a.messageText = msg; a.runModal() }
+            return msg
+        }
+    }
+
+    /// Loads the one picture of all angles. When it is missing or made for other angles, it is made now.
+    @discardableResult
+    func loadProxies(buildIfMissing: Bool) -> String {
+        let doc = session.doc
+        let dir = doc.folder.appendingPathComponent("proxy")
+        let mos = dir.appendingPathComponent("mosaic.mp4"), lay = dir.appendingPathComponent("mosaic.json")
+        var ok = FileManager.default.fileExists(atPath: mos.path) && FileManager.default.fileExists(atPath: lay.path)
+        if ok, let j = try? JSONSerialization.jsonObject(with: Data(contentsOf: lay)) as? [String: Any] {
+            ok = (j["angles"] as? [String]) == doc.project.angles.map { $0.id }
+        }
+        guard ok else {
+            if buildIfMissing { makeProxies() }
+            return "no proxies"
+        }
+        do {
+            try session.engine.load(mosaicFile: mos, layout: lay, song: URL(fileURLWithPath: doc.project.songPath), fps: doc.fps, frames: doc.frames, lead: doc.project.leadIn)
+            root.projectChanged()
+            return "ok"
+        } catch {
+            session.say("The proxies cannot be played: \(error.localizedDescription)")
+            return "error: \(error.localizedDescription)"
+        }
+    }
+
+    @objc func makeProxies() {
+        guard builder == nil, !session.doc.project.anglesFile.isEmpty else { return }
+        guard let script = Bundle.main.path(forResource: "build_proxies", ofType: "py"),
+              let py = ["/opt/homebrew/bin/python3", "/usr/local/bin/python3", "/usr/bin/python3"].first(where: { FileManager.default.isExecutableFile(atPath: $0) }) else {
+            session.say("Python 3 is needed to make the proxies"); return
+        }
+        let p = Process(), out = Pipe()
+        p.executableURL = URL(fileURLWithPath: py)
+        p.arguments = [script, session.doc.project.anglesFile, session.doc.folder.path]
+        p.standardOutput = out; p.standardError = FileHandle.nullDevice
+        var failed = ""
+        out.fileHandleForReading.readabilityHandler = { [weak self] h in
+            let text = String(decoding: h.availableData, as: UTF8.self)
+            for line in text.split(separator: "\n") {
+                if line.hasPrefix("PROGRESS ") {
+                    let parts = line.split(separator: " ", maxSplits: 2)
+                    let pct = Int(((Double(parts.count > 1 ? parts[1] : "0") ?? 0) * 100).rounded())
+                    let what = parts.count > 2 ? String(parts[2]) : ""
+                    DispatchQueue.main.async { self?.session.busyText = "Making the proxies: \(pct) %  ·  \(what)" }
+                } else if line.hasPrefix("ERROR ") { failed = String(line.dropFirst(6)) }
+            }
+        }
+        p.terminationHandler = { [weak self] pr in
+            DispatchQueue.main.async {
+                out.fileHandleForReading.readabilityHandler = nil
+                self?.builder = nil; self?.session.busyText = ""
+                if pr.terminationStatus == 0 { self?.loadProxies(buildIfMissing: false) } else { self?.session.say("The proxies could not be made. \(failed.suffix(200))") }
+            }
+        }
+        do { try p.run(); builder = p; session.busyText = "Making the proxies…" } catch { session.say("The proxies could not be started: \(error.localizedDescription)") }
+    }
+
+    @objc func importEdit() {
+        let p = NSOpenPanel(); p.message = "Choose the edit (a mantra-edit JSON file)"
+        guard p.runModal() == .OK, let u = p.url else { return }
+        do { session.say(try session.doc.importEdit(u)) } catch { let a = NSAlert(); a.messageText = "This edit cannot be brought in: \(error.localizedDescription)"; a.runModal() }
+    }
+
+    /// A project by hand: a song and video files. They are laid at the song's start and marked "unsure": the sync is not this app's work.
+    @objc func newByHand() {
+        let sp = NSOpenPanel(); sp.message = "1 of 2: choose the song (the master, it will never move)"; sp.allowedContentTypes = [.audio]
+        guard sp.runModal() == .OK, let song = sp.url else { return }
+        let vp = NSOpenPanel(); vp.message = "2 of 2: choose the video files, one for each angle"; vp.allowsMultipleSelection = true; vp.allowedContentTypes = [.movie]
+        guard vp.runModal() == .OK, !vp.urls.isEmpty else { return }
+        let sa = AVURLAsset(url: song)
+        let dur = sa.duration.seconds
+        var angles: [[String: Any]] = []
+        var fps: [Int] = [25, 1]
+        for (i, u) in vp.urls.prefix(16).enumerated() {
+            let a = AVURLAsset(url: u)
+            guard let t = a.tracks(withMediaType: .video).first else { continue }
+            let r = Double(t.nominalFrameRate)
+            let fr: [Int] = abs(r - r.rounded()) < 0.01 ? [Int(r.rounded()), 1] : [Int((r * 1001).rounded()), 1001]
+            if i == 0 { fps = fr }
+            let d = a.duration.seconds
+            angles.append(["id": u.deletingPathExtension().lastPathComponent, "path": u.path, "label": u.deletingPathExtension().lastPathComponent,
+                           "clip_range": [0, d], "video": ["w": Int(t.naturalSize.width), "h": Int(t.naturalSize.height), "fps": fr, "transfer": NSNull()],
+                           "sync": ["offset": 0, "drift_ppm": 0, "verdict": "unsure", "note": "laid at the start of the song by hand, not synced"],
+                           "covers": [0, min(dur, d)]])
+        }
+        let name = song.deletingPathExtension().lastPathComponent
+        let j: [String: Any] = ["format": "mantra-angles", "version": 1, "name": name, "fps": fps, "written_by": "\(APP_NAME) v\(VERSION), by hand",
+                                "song": ["path": song.path, "duration": dur], "music": ["grid": "free", "sections": [["id": "s1", "name": "", "start": 0, "end": dur]]], "angles": angles]
+        let root = Doc.projectsRoot()
+        try? FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let url = root.appendingPathComponent("\(Doc.safe(name)).angles.json")
+        guard let data = try? JSONSerialization.data(withJSONObject: j, options: [.prettyPrinted]), (try? data.write(to: url)) != nil else { session.say("The project could not be written to \(root.path)"); return }
+        open(url)
+    }
+
+    // MARK: settings: the controller, large, with what every control does
+
+    @objc func openSettings() {
+        if let w = settings { w.makeKeyAndOrderFront(nil); return }
+        let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1500, height: 800), styleMask: [.titled, .closable, .resizable, .fullSizeContentView], backing: .buffered, defer: false)
+        w.title = "Settings"
+        w.titleVisibility = .hidden
+        w.titlebarAppearsTransparent = true
+        w.appearance = NSAppearance(named: .darkAqua); w.backgroundColor = Theme.bg
+        w.isReleasedWhenClosed = false
+        w.contentView = SettingsView(session: session)
+        w.minSize = NSSize(width: 1100, height: 640)
+        w.center(); w.delegate = self
+        settings = w
+        w.makeKeyAndOrderFront(nil)
+    }
+}
