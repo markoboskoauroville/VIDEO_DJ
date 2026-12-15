@@ -232,6 +232,8 @@ final class FilmRecorder {
     private var written = 0, slow = 0
     private var frameLog: [[Int]] = []
     private var worstMs = 0.0
+    private var uiCache: CGImage?            // the parts of the app that stand still between two changes of state
+    private var uiDirty = true
     var caption = ""
     var captionUntil = 0.0
     static let W: CGFloat = 1920, H: CGFloat = 1080, appH: CGFloat = 1080
@@ -254,6 +256,7 @@ final class FilmRecorder {
         ctlWindow.contentView = ctl
         root.projectChanged()
         root.layoutSubtreeIfNeeded()
+        s.onState.append { [weak self] in self?.uiDirty = true }
     }
 
     func start(to url: URL) throws {
@@ -327,7 +330,17 @@ final class FilmRecorder {
         root.advance()
         if root.needsLayout { root.layoutSubtreeIfNeeded() }
         // the app, as it is
-        drawView(root, in: cg(root.bounds), ctx)
+        if uiDirty || uiCache == nil {
+            uiDirty = false
+            if let c = CGContext(data: nil, width: Int(FilmRecorder.W), height: Int(FilmRecorder.H), bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB(),
+                                 bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue) {
+                c.setFillColor(Theme.bg.cgColor); c.fill(full)
+                drawView(root, in: cg(root.bounds), c)
+                uiCache = c.makeImage()
+            }
+        }
+        if let u = uiCache { ctx.draw(u, in: full) }
+        drawView(root.transport, in: cg(root.transport.frame), ctx)
         // the pictures: the same crops of the same decoded frame the window shows
         if let pb = s.engine.buffer {
             var imgo: CGImage?
@@ -340,7 +353,7 @@ final class FilmRecorder {
                     guard i >= 0, let t = tile(i) else { return }
                     ctx.saveGState()
                     ctx.addPath(CGPath(roundedRect: r, cornerWidth: radius, cornerHeight: radius, transform: nil)); ctx.clip()
-                    ctx.setAlpha(alpha); ctx.interpolationQuality = .medium
+                    ctx.setAlpha(alpha); ctx.interpolationQuality = .low
                     ctx.draw(t, in: r)
                     ctx.restoreGState()
                 }
