@@ -5,7 +5,7 @@ import AppKit
 import AVFoundation
 import UniformTypeIdentifiers
 
-let VERSION = 5
+let VERSION = 6
 let APP_NAME = "Video DJ (Mantra)"
 
 @main
@@ -122,11 +122,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             return
         }
         if let r = record {
+            window.orderOut(nil)        // while the film is made nothing else is drawn
             let fr = FilmRecorder(session: session)
             do {
                 try fr.start(to: URL(fileURLWithPath: r))
-                fr.caption = "Played by the computer; the lights on the console are real, the fingers are drawn."
-                fr.captionUntil = CACurrentMediaTime() + 12
+                fr.captions = [(0.5, 7.5, "Played by the computer: the lights on the console are real, the fingers are drawn."),
+                               (8, 15, "Dim lights on HOT CUE, LOOP and pads 1 and 2 are the console at rest. A press is bright blue."),
+                               (15.5, 22, "Left hand: the angle that is on. Right hand: a flash of the drum on the stroke.")]
                 p.recorder = fr
             } catch { NSLog("[VideoDJ] film: %@", "\(error)") }
             p.reportURL = URL(fileURLWithPath: r + ".json")

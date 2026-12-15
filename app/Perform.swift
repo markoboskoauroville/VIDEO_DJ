@@ -7,6 +7,7 @@ import AVFoundation
 import CoreMIDI
 import VideoToolbox
 import QuartzCore
+import CoreImage
 
 final class Performer {
     unowned let app: AppDelegate
@@ -232,10 +233,11 @@ final class FilmRecorder {
     private var written = 0, slow = 0
     private var frameLog: [[Int]] = []
     private var worstMs = 0.0
-    private var uiCache: CGImage?            // the parts of the app that stand still between two changes of state
-    private var uiDirty = true
-    var caption = ""
-    var captionUntil = 0.0
+    private let ci = CIContext(options: [.workingColorSpace: NSNull(), .outputColorSpace: NSNull()])     // the bytes pass as they are
+    private var chrome: CIImage?, chromeKey = ""
+    private var tlImage: CIImage?, tlGen = -1, docGen = 0
+    private var overlay: CGContext?
+    var captions: [(from: Double, to: Double, text: String)] = []      // seconds of the film
     static let W: CGFloat = 1920, H: CGFloat = 1080, appH: CGFloat = 1080
     static let cam = CGRect(x: 1264, y: 312, width: 640, height: 360)        // top-left coordinates, the room for the filmed console
     static let ctlRect = CGRect(x: 1264, y: 692, width: 640, height: 373)
@@ -256,7 +258,7 @@ final class FilmRecorder {
         ctlWindow.contentView = ctl
         root.projectChanged()
         root.layoutSubtreeIfNeeded()
-        s.onState.append { [weak self] in self?.uiDirty = true }
+        s.doc.onChange.append { [weak self] in self?.docGen += 1 }
     }
 
     func start(to url: URL) throws {
@@ -268,7 +270,8 @@ final class FilmRecorder {
         let i = AVAssetWriterInput(mediaType: .video, outputSettings: settings)
         i.expectsMediaDataInRealTime = true
         let a = AVAssetWriterInputPixelBufferAdaptor(assetWriterInput: i, sourcePixelBufferAttributes: [
-            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA, kCVPixelBufferWidthKey as String: Int(FilmRecorder.W), kCVPixelBufferHeightKey as String: Int(FilmRecorder.H)])
+            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA, kCVPixelBufferWidthKey as String: Int(FilmRecorder.W), kCVPixelBufferHeightKey as String: Int(FilmRecorder.H),
+            kCVPixelBufferIOSurfacePropertiesKey as String: [String: Any](), kCVPixelBufferMetalCompatibilityKey as String: true])
         w.add(i)
         guard w.startWriting() else { throw Err("the film cannot be written: \(w.error?.localizedDescription ?? "")") }
         w.startSession(atSourceTime: .zero)
@@ -298,12 +301,7 @@ final class FilmRecorder {
         var pbo: CVPixelBuffer?
         CVPixelBufferPoolCreatePixelBuffer(nil, pool, &pbo)
         guard let pb = pbo else { return }
-        CVPixelBufferLockBaseAddress(pb, [])
-        if let ctx = CGContext(data: CVPixelBufferGetBaseAddress(pb), width: Int(FilmRecorder.W), height: Int(FilmRecorder.H), bitsPerComponent: 8, bytesPerRow: CVPixelBufferGetBytesPerRow(pb),
-                               space: CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue) {
-            render(ctx, now: now)
-        }
-        CVPixelBufferUnlockBaseAddress(pb, [])
+        render(into: pb, now: now)
         a.append(pb, withPresentationTime: CMTime(value: CMTimeValue(k), timescale: 25))
         lastK = k; written += 1
         // every half second: which film frame of the song was on at this frame of the recording
@@ -323,77 +321,88 @@ final class FilmRecorder {
         ctx.restoreGState()
     }
 
-    private func render(_ ctx: CGContext, now: Double) {
+    private func bitmap(_ w: Int, _ h: Int) -> CGContext? {
+        CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB(),
+                  bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue)
+    }
+
+    /// One frame of the film. What stands still is drawn once per change (the app's frame, the song with the edit); what moves
+    /// every frame is small (time, marks on the pictures, the drawn console); the pictures themselves are placed by the
+    /// graphics processor from the same decoded frame the window shows.
+    private func render(into pb: CVPixelBuffer, now: Double) {
         let s = session
-        let full = CGRect(x: 0, y: 0, width: FilmRecorder.W, height: FilmRecorder.H)
-        ctx.setFillColor(Theme.bg.cgColor); ctx.fill(full)
+        let W = FilmRecorder.W, H = FilmRecorder.H
+        let full = CGRect(x: 0, y: 0, width: W, height: H)
         root.advance()
-        if root.needsLayout { root.layoutSubtreeIfNeeded() }
-        // the app, as it is
-        if uiDirty || uiCache == nil {
-            uiDirty = false
-            if let c = CGContext(data: nil, width: Int(FilmRecorder.W), height: Int(FilmRecorder.H), bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB(),
-                                 bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue) {
-                c.setFillColor(Theme.bg.cgColor); c.fill(full)
-                drawView(root, in: cg(root.bounds), c)
-                uiCache = c.makeImage()
+        if root.needsLayout { root.layoutSubtreeIfNeeded(); chromeKey = "" }
+        let key = "\(s.doc.edit.current)|\(s.selected)|\(s.lanesOpen)|\(s.playMode)|\(s.padMode)|\(s.overdub)|\(s.snap)|\(s.rate)|\(s.doc.project.name)|\(s.doc.padAngles.count)|\(s.engine.loaded)"
+        if key != chromeKey || chrome == nil, let c = bitmap(Int(W), Int(H)) {
+            chromeKey = key; tlGen = -1
+            c.setFillColor(Theme.bg.cgColor); c.fill(full)
+            drawView(root, in: cg(root.bounds), c)
+            if let i = c.makeImage() { chrome = CIImage(cgImage: i) }
+        }
+        let tf = root.timeline.frame
+        if tlGen != docGen || tlImage == nil, tf.width >= 1, tf.height >= 1, let c = bitmap(Int(tf.width), Int(tf.height)) {
+            tlGen = docGen
+            drawView(root.timeline, in: CGRect(origin: .zero, size: tf.size), c)
+            if let i = c.makeImage() { tlImage = CIImage(cgImage: i).transformed(by: CGAffineTransform(translationX: cg(tf).minX, y: cg(tf).minY)) }
+        }
+        var img = chrome ?? CIImage(color: .black).cropped(to: full)
+        if let t = tlImage { img = t.composited(over: img) }
+        if let vb = s.engine.buffer {
+            let v = CIImage(cvPixelBuffer: vb)
+            let m = s.engine.mosaic
+            let vw = v.extent.width, vh = v.extent.height
+            func put(_ i: Int, _ r: CGRect, alpha: CGFloat = 1) {
+                guard i >= 0, r.width >= 1, r.height >= 1 else { return }
+                let u = m.rect(i)
+                let crop = CGRect(x: u.minX * vw, y: (1 - u.minY - u.height) * vh, width: u.width * vw, height: u.height * vh)
+                var t = v.cropped(to: crop).transformed(by: CGAffineTransform(translationX: -crop.minX, y: -crop.minY))
+                t = t.transformed(by: CGAffineTransform(scaleX: r.width / crop.width, y: r.height / crop.height)).transformed(by: CGAffineTransform(translationX: r.minX, y: r.minY))
+                if alpha < 1 { t = t.applyingFilter("CIColorMatrix", parameters: ["inputAVector": CIVector(x: 0, y: 0, z: 0, w: alpha)]) }
+                img = t.cropped(to: r).composited(over: img)
             }
+            let p = s.currentPicture()
+            let pr = cg(root.programme.frame)
+            put(p.a, pr)
+            if p.b >= 0, p.mix > 0 { put(p.b, pr, alpha: CGFloat(p.mix)) }
+            if p.flash >= 0, p.flashOpacity > 0 { put(p.flash, pr, alpha: CGFloat(p.flashOpacity)) }
+            let pads = s.doc.padAngles
+            let mo = root.multiview.frame.origin
+            for i in 0..<min(pads.count, root.multiview.tiles.count) { put(pads[i], cg(root.multiview.tileRect(i).offsetBy(dx: mo.x, dy: mo.y))) }
         }
-        if let u = uiCache { ctx.draw(u, in: full) }
-        drawView(root.transport, in: cg(root.transport.frame), ctx)
-        // the pictures: the same crops of the same decoded frame the window shows
-        if let pb = s.engine.buffer {
-            var imgo: CGImage?
-            VTCreateCGImageFromCVPixelBuffer(pb, options: nil, imageOut: &imgo)
-            if let img = imgo {
-                let m = s.engine.mosaic
-                let iw = CGFloat(img.width), ih = CGFloat(img.height)
-                func tile(_ i: Int) -> CGImage? { let r = m.rect(i); return img.cropping(to: CGRect(x: r.minX * iw, y: r.minY * ih, width: r.width * iw, height: r.height * ih)) }
-                func put(_ i: Int, _ r: CGRect, alpha: CGFloat = 1, radius: CGFloat = 5) {
-                    guard i >= 0, let t = tile(i) else { return }
-                    ctx.saveGState()
-                    ctx.addPath(CGPath(roundedRect: r, cornerWidth: radius, cornerHeight: radius, transform: nil)); ctx.clip()
-                    ctx.setAlpha(alpha); ctx.interpolationQuality = .low
-                    ctx.draw(t, in: r)
-                    ctx.restoreGState()
-                }
-                let p = s.currentPicture()
-                let pr = cg(root.programme.frame)
-                ctx.setFillColor(NSColor.black.cgColor); ctx.fill(pr)
-                put(p.a, pr, radius: 6)
-                if p.b >= 0, p.mix > 0 { put(p.b, pr, alpha: CGFloat(p.mix), radius: 6) }
-                if p.flash >= 0, p.flashOpacity > 0 { put(p.flash, pr, alpha: CGFloat(p.flashOpacity), radius: 6) }
-                let pads = s.doc.padAngles
-                let mo = root.multiview.frame.origin
-                for i in 0..<min(pads.count, root.multiview.tiles.count) {
-                    let tr = root.multiview.tileRect(i)
-                    put(pads[i], cg(tr.offsetBy(dx: mo.x, dy: mo.y)))
-                }
+        if overlay == nil { overlay = bitmap(Int(W), Int(H)) }
+        if let o = overlay {
+            o.clear(full)
+            drawView(root.transport, in: cg(root.transport.frame), o)
+            drawView(root.programme.over, in: cg(root.programme.frame), o)
+            drawView(root.multiview.over, in: cg(root.multiview.frame), o)
+            let hr = root.timeline.headRect.offsetBy(dx: tf.minX, dy: tf.minY)
+            o.setFillColor(Theme.text.cgColor); o.fill(cg(hr))
+            // the filmed console's room, and under it the drawn console with what the hands do
+            let camR = cg(FilmRecorder.cam), ctlR = cg(FilmRecorder.ctlRect)
+            o.setFillColor(Theme.panel.cgColor)
+            o.addPath(CGPath(roundedRect: camR, cornerWidth: 8, cornerHeight: 8, transform: nil)); o.fillPath()
+            o.addPath(CGPath(roundedRect: ctlR, cornerWidth: 8, cornerHeight: 8, transform: nil)); o.fillPath()
+            drawView(ctl, in: ctlR, o)
+            let g = NSGraphicsContext(cgContext: o, flipped: false)
+            NSGraphicsContext.saveGraphicsState(); NSGraphicsContext.current = g
+            func text(_ t: String, _ x: CGFloat, top: CGFloat, _ font: NSFont, _ c: NSColor, centre: Bool) {
+                let a = NSAttributedString(string: t, attributes: [.font: font, .foregroundColor: c])
+                a.draw(at: NSPoint(x: centre ? x - a.size().width / 2 : x, y: H - top - a.size().height))
             }
+            text("The console, filmed", FilmRecorder.cam.minX, top: FilmRecorder.cam.minY - 21, Theme.font(12, .medium), Theme.muted, centre: false)
+            text("The same console, drawn: what the hands do", FilmRecorder.ctlRect.minX, top: FilmRecorder.ctlRect.minY - 19, Theme.font(12, .medium), Theme.muted, centre: false)
+            // captions live in the quiet band between the picture and the song
+            let ft = now - t0
+            if let caption = captions.first(where: { ft >= $0.from && ft < $0.to })?.text {
+                let band = (root.programme.frame.maxY + tf.minY) / 2
+                text(caption, root.programme.frame.midX, top: band - 12, Theme.font(19, .medium), Theme.accent2, centre: true)
+            }
+            NSGraphicsContext.restoreGraphicsState()
+            if let i = o.makeImage() { img = CIImage(cgImage: i).composited(over: img) }
         }
-        drawView(root.programme.over, in: cg(root.programme.frame), ctx)
-        drawView(root.multiview.over, in: cg(root.multiview.frame), ctx)
-        let hr = root.timeline.headRect.offsetBy(dx: root.timeline.frame.minX, dy: root.timeline.frame.minY)
-        ctx.setFillColor(Theme.text.cgColor); ctx.fill(cg(hr))
-        // below: the hole for the filmed console, and the drawn controller with what the hands do
-        let camR = cg(FilmRecorder.cam), ctlR = cg(FilmRecorder.ctlRect)
-        ctx.setFillColor(Theme.panel.cgColor)
-        ctx.addPath(CGPath(roundedRect: camR, cornerWidth: 8, cornerHeight: 8, transform: nil)); ctx.fillPath()
-        ctx.addPath(CGPath(roundedRect: ctlR, cornerWidth: 8, cornerHeight: 8, transform: nil)); ctx.fillPath()
-        drawView(ctl, in: ctlR, ctx)
-        let g = NSGraphicsContext(cgContext: ctx, flipped: false)
-        NSGraphicsContext.saveGraphicsState(); NSGraphicsContext.current = g
-        func text(_ t: String, _ x: CGFloat, top: CGFloat, _ font: NSFont, _ c: NSColor, centre: Bool) {
-            let a = NSAttributedString(string: t, attributes: [.font: font, .foregroundColor: c])
-            a.draw(at: NSPoint(x: centre ? x - a.size().width / 2 : x, y: FilmRecorder.H - top - a.size().height))
-        }
-        text("The console, filmed", FilmRecorder.cam.minX, top: FilmRecorder.cam.minY - 21, Theme.font(12, .medium), Theme.muted, centre: false)
-        text("The same console, drawn: what the hands do", FilmRecorder.ctlRect.minX, top: FilmRecorder.ctlRect.minY - 19, Theme.font(12, .medium), Theme.muted, centre: false)
-        // captions live in the quiet band between the picture and the song
-        if !caption.isEmpty, now < captionUntil {
-            let band = (root.programme.frame.maxY + root.timeline.frame.minY) / 2
-            text(caption, root.programme.frame.midX, top: band - 12, Theme.font(19, .medium), Theme.accent2, centre: true)
-        }
-        NSGraphicsContext.restoreGraphicsState()
+        ci.render(img, to: pb, bounds: full, colorSpace: nil)
     }
 }
