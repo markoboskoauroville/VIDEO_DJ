@@ -321,29 +321,41 @@ final class FilmRecorder {
 
     func stop(_ done: @escaping ([String: Any]) -> Void) {
         timer?.invalidate(); timer = nil
-        guard let w = writer, let i = input else { done([:]); return }
+        guard let w = writer, let i = input, let ad = adaptor else { done([:]); return }
+        let until = CACurrentMediaTime() + 5
+        while !waiting.isEmpty, CACurrentMediaTime() < until {
+            if i.isReadyForMoreMediaData { let x = waiting.removeFirst(); ad.append(x.0, withPresentationTime: CMTime(value: CMTimeValue(x.1), timescale: 25)) } else { usleep(2000) }
+        }
         i.markAsFinished()
-        let info: [String: Any] = ["film_frames": written, "film_span_frames": lastK + 1, "frames_missed": max(0, lastK + 1 - written), "slowest_frame_ms": worstMs.rounded(),
+        let info: [String: Any] = ["film_frames": written, "film_span_frames": lastK + 1, "frames_missed": max(0, lastK + 1 - written), "slowest_frame_ms": worstMs.rounded(), "mean_frame_ms": (sumMs / Double(max(1, written)) * 10).rounded() / 10, "held_for_the_encoder": notReady, "missed_at": missedAt,
                                    "film_t0_host": t0, "frame_log": frameLog, "film": w.outputURL.path,
                                    "camera_hole": [FilmRecorder.cam.minX, FilmRecorder.cam.minY, FilmRecorder.cam.width, FilmRecorder.cam.height]]
         w.finishWriting { DispatchQueue.main.async { done(info) } }
         writer = nil; input = nil; adaptor = nil
     }
 
+    private var waiting: [(CVPixelBuffer, Int)] = []      // drawn in time, not yet taken by the encoder
+    private var notReady = 0, late = 0, sumMs = 0.0, missedAt: [Int] = []
     private func step() {
         guard let i = input, let a = adaptor, let pool = a.pixelBufferPool else { return }
+        while let w = waiting.first, i.isReadyForMoreMediaData {
+            a.append(w.0, withPresentationTime: CMTime(value: CMTimeValue(w.1), timescale: 25)); waiting.removeFirst()
+        }
         let now = CACurrentMediaTime()
         let k = Int((now - t0) * 25)
-        guard k > lastK, i.isReadyForMoreMediaData else { return }
+        guard k > lastK else { return }
+        if k > lastK + 1, lastK >= 0 { late += k - lastK - 1; if missedAt.count < 80 { missedAt.append(k) } }
         var pbo: CVPixelBuffer?
         CVPixelBufferPoolCreatePixelBuffer(nil, pool, &pbo)
         guard let pb = pbo else { return }
         render(into: pb, now: now)
-        a.append(pb, withPresentationTime: CMTime(value: CMTimeValue(k), timescale: 25))
+        if waiting.isEmpty, i.isReadyForMoreMediaData { a.append(pb, withPresentationTime: CMTime(value: CMTimeValue(k), timescale: 25)) }
+        else { notReady += 1; waiting.append((pb, k)) }
         lastK = k; written += 1
         // every half second: which film frame of the song was on at this frame of the recording
         if k % 12 == 0 || session.engine.shownFrame < 3 { frameLog.append([k, session.engine.shownFrame, session.engine.playing ? 1 : 0]) }
         let ms = (CACurrentMediaTime() - now) * 1000
+        sumMs += ms
         if ms > worstMs { worstMs = ms }
     }
 
