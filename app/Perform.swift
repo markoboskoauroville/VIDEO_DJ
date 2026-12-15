@@ -142,6 +142,8 @@ final class Performer {
         s.stop(); s.selected = -1; s.next = -1
         s.setTempo(1); s.flashBefore = 3; s.flashAfter = 3; s.snap = .off; s.latencyMs = 0; s.padMode = .cut; s.overdub = true
         s.engine.seek(frame: startF)
+        // the crossfader of the performance starts at the left end, wherever the real one stands (it is not read meanwhile)
+        after(0.3) { self.send([0xB0, 0x00, 0x00]); self.send([0xB0, 0x20, 0x00]) }
         app.root.controller.fingers = { [weak self] in self?.fingers() ?? [] }
         recorder?.ctl.fingers = app.root.controller.fingers
         after(1.2) {
