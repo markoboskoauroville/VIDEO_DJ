@@ -5,7 +5,7 @@ import AppKit
 import AVFoundation
 import UniformTypeIdentifiers
 
-let VERSION = 8
+let VERSION = 9
 let APP_NAME = "Video DJ (Mantra)"
 
 @main
@@ -59,7 +59,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
 
-    func applicationShouldTerminateAfterLastWindowClosed(_ s: NSApplication) -> Bool { true }
+    func applicationShouldTerminateAfterLastWindowClosed(_ s: NSApplication) -> Bool { performer == nil }      // its window is put away while a film is made
     func applicationWillTerminate(_ n: Notification) {
         if session.doc.candidate != nil { session.doc.endTake() }
         session.midi.allOff()
@@ -136,7 +136,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         p.onDone = { [weak self] _ in
             self?.driveTimer?.invalidate(); self?.driveTimer = nil
             if let a = self?.activity { ProcessInfo.processInfo.endActivity(a); self?.activity = nil }
-            if quit { NSApp.terminate(nil) }
+            if quit { NSApp.terminate(nil) } else { self?.performer = nil; self?.window.orderBack(nil) }
         }
         p.run()
     }
