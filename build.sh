@@ -8,7 +8,8 @@ APP="build/$NAME.app"
 rm -rf build
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources" build/AppIcon.iconset
 ./tools/check_one_title.sh
-swiftc -O -swift-version 5 -parse-as-library -o "$APP/Contents/MacOS/$NAME" app/*.swift \
+# TARGET (e.g. arm64-apple-macos15.0) makes the same app on any build machine, also an Intel one
+swiftc -O -swift-version 5 -parse-as-library ${TARGET:+-target "$TARGET"} -o "$APP/Contents/MacOS/$NAME" app/*.swift \
   -framework AppKit -framework AVFoundation -framework CoreMIDI -framework QuartzCore -framework CoreVideo -framework CoreMedia
 swift tools/make_icon.swift build/icon_1024.png
 for s in 16 32 128 256 512; do

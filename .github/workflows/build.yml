@@ -6,6 +6,10 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      image:
+        description: build machine (macos-15, macos-14, macos-15-intel)
+        default: macos-15
 permissions:
   contents: write
 env:
@@ -13,11 +17,11 @@ env:
   VERSION_FILE: app/App.swift
 jobs:
   build:
-    runs-on: macos-15
+    runs-on: ${{ inputs.image || 'macos-15' }}
     steps:
       - uses: actions/checkout@v4
       - name: Build
-        run: SIGN=- NO_INSTALL=1 ./build.sh
+        run: TARGET=arm64-apple-macos15.0 SIGN=- NO_INSTALL=1 ./build.sh
       - name: Pack
         run: cd build && ditto -c -k --keepParent "$APP.app" app.zip
       - name: Release (Latest)
