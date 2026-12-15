@@ -383,10 +383,10 @@ final class Session {
                 let snapT = abs(t - 1) < 0.02 ? 1.0 : t
                 setTempo(snapT); touch(c, "Tempo", pct(engine.tempo))
             case .crossfader:
-                crossfader(v, host: CACurrentMediaTime())
+                crossfader(v, host: midi.eventHost ?? CACurrentMediaTime())
                 touch(c, next >= 0 ? "Fade to \(angleName(next))" : "Fader", next >= 0 ? pct(liveMix?.mix ?? 0) : "hold CUE and press a pad first")
             case .volumeL:
-                crossfader(v, host: CACurrentMediaTime()); touch(c, "Dissolve", pct(v))
+                crossfader(v, host: midi.eventHost ?? CACurrentMediaTime()); touch(c, "Dissolve", pct(v))
             case .master: engine.volume = Float(v); touch(c, "Volume", pct(v))
             case .filterL: flashAfter = max(1, Int((v * 6).rounded())); touch(c, "Flash length", "\(flashBefore) + \(flashAfter) frames")
             case .filterR: fadeFrames = max(1, Int((v * 50).rounded())); touch(c, "Fade length", "\(fadeFrames) frames")

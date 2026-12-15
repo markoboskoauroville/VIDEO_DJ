@@ -102,7 +102,10 @@ final class Midi {
     }
 
     /// The bytes of the controller, turned into events. Also called by the tests with the same bytes.
+    /// the moment of the message that is being handled now (a fader has no time of its own in its event)
+    var eventHost: Double?
     func handle(_ st: Int, _ d1: Int, _ d2: Int, host: Double) {
+        eventHost = host; defer { eventHost = nil }
         let type = st & 0xF0, ch = st & 0x0F
         let emit: (MidiEvent) -> Void = { [weak self] e in self?.onEvent?(e) }
         if type == 0x90 || type == 0x80 {
