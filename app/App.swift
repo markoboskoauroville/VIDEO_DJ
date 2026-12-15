@@ -5,7 +5,7 @@ import AppKit
 import AVFoundation
 import UniformTypeIdentifiers
 
-let VERSION = 3
+let VERSION = 4
 let APP_NAME = "Video DJ (Mantra)"
 
 @main

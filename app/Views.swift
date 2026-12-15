@@ -380,7 +380,8 @@ final class RootView: NSView {
     private var lastKey = ""
     private var lastCount: Int? = nil
     var passive = false        // a second copy for the film: it only draws, the first one drives the engine
-    var wide = false           // programme, angles and takes side by side (the film's upper picture)
+    var wide = false           // the layout of the film
+    static let filmColumn: CGFloat = 640
     private var showCtl: Bool { wide ? false : session.showController }
     override var isFlipped: Bool { true }
     override var acceptsFirstResponder: Bool { true }
@@ -419,27 +420,29 @@ final class RootView: NSView {
         let W = bounds.width, H = bounds.height, m: CGFloat = 16
         let head: CGFloat = 44, nav: CGFloat = 64
         let tlH = timeline.wantedHeight()
+        if wide {
+            // the film: the programme large on the left with the song under it; on the right the angles, and under them
+            // the room for the filmed console and the drawn one, one above the other so a pad is found in both at a glance
+            let col = RootView.filmColumn, leftW = W - col - m
+            transport.frame = NSRect(x: 0, y: H - nav, width: leftW, height: nav)
+            timeline.frame = NSRect(x: 0, y: H - nav - tlH, width: leftW, height: tlH)
+            let pw = leftW - 2 * m, ph = (pw * 9 / 16).rounded(.down)
+            programme.frame = NSRect(x: m, y: head, width: pw, height: ph)
+            multiview.forceCols = 3
+            multiview.frame = NSRect(x: leftW, y: head, width: col, height: multiview.height(forWidth: col, count: multiview.tiles.count))
+            panel.isHidden = true
+            needsDisplay = true
+            return
+        }
         transport.frame = NSRect(x: 0, y: H - nav, width: W, height: nav)
         timeline.frame = NSRect(x: 0, y: H - nav - tlH, width: W, height: tlH)
         let stage = NSRect(x: m, y: head, width: W - 2 * m, height: H - head - nav - tlH - m)
-        let minCol: CGFloat = 400
+        let minCol: CGFloat = max(420, (W * 0.3).rounded())
         var pw = (stage.height * 16 / 9).rounded(.down), ph = stage.height
         if pw > stage.width - m - minCol { pw = stage.width - m - minCol; ph = (pw * 9 / 16).rounded(.down) }
         programme.frame = NSRect(x: stage.minX, y: stage.minY, width: pw, height: ph)
         let cx = stage.minX + pw + m, cw = stage.maxX - cx
         let n = multiview.tiles.count
-        if wide {
-            multiview.forceCols = 3
-            let rows = CGFloat(Int(ceil(Double(max(1, n)) / 3)))
-            let th = ((stage.height - 8 * (rows - 1)) / rows).rounded(.down), tw = (th * 16 / 9).rounded(.down)
-            let mw = min(cw * 0.78, 3 * tw + 16)
-            multiview.frame = NSRect(x: cx, y: stage.minY, width: mw, height: stage.height)
-            panel.frame = NSRect(x: cx + mw + m, y: stage.minY, width: max(0, cw - mw - m), height: stage.height)
-            takes.frame = NSRect(x: 0, y: 36, width: panel.bounds.width, height: max(0, panel.bounds.height - 36))
-            controller.isHidden = true; takes.isHidden = false
-            needsDisplay = true
-            return
-        }
         // the angles get what they need; with many angles and little room the tiles shrink so the panel below keeps its place
         var mvW = cw
         let panelMin: CGFloat = session.showController ? min(stage.height * 0.42, cw * 660 / 1218 + 64) : 150
@@ -471,6 +474,7 @@ final class RootView: NSView {
             let t = NSImage(size: img.size, flipped: false) { r in img.draw(in: r); Theme.muted.set(); r.fill(using: .sourceAtop); return true }
             t.draw(in: NSRect(x: gearRect.midX - img.size.width / 2, y: gearRect.midY - img.size.height / 2, width: img.size.width, height: img.size.height))
         }
+        if wide { return }
         // the two tabs of the panel
         tabRects = []
         var x = panel.frame.minX + 14

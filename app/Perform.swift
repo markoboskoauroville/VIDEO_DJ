@@ -222,7 +222,7 @@ final class FilmRecorder {
     let window: NSWindow
     let ctlWindow: NSWindow
     let root: RootView
-    let ctl = ControllerView(frame: NSRect(x: 0, y: 0, width: 738, height: 400))
+    let ctl = ControllerView(frame: NSRect(x: 0, y: 0, width: 640, height: 373))
     private var writer: AVAssetWriter?
     private var input: AVAssetWriterInput?
     private var adaptor: AVAssetWriterInputPixelBufferAdaptor?
@@ -234,9 +234,9 @@ final class FilmRecorder {
     private var worstMs = 0.0
     var caption = ""
     var captionUntil = 0.0
-    static let W: CGFloat = 1920, H: CGFloat = 1080, appH: CGFloat = 640
-    static let cam = CGRect(x: 157, y: 672, width: 711, height: 400)        // top-left coordinates, the hole for the filmed console
-    static let ctlRect = CGRect(x: 1025, y: 672, width: 738, height: 400)
+    static let W: CGFloat = 1920, H: CGFloat = 1080, appH: CGFloat = 1080
+    static let cam = CGRect(x: 1264, y: 312, width: 640, height: 360)        // top-left coordinates, the room for the filmed console
+    static let ctlRect = CGRect(x: 1264, y: 692, width: 640, height: 373)
 
     init(session s: Session) {
         session = s
@@ -247,7 +247,7 @@ final class FilmRecorder {
         root.passive = true; root.wide = true
         root.frame = NSRect(x: 0, y: 0, width: FilmRecorder.W, height: FilmRecorder.appH)
         window.contentView = root
-        ctlWindow = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 738, height: 400), styleMask: [.borderless], backing: .buffered, defer: true)
+        ctlWindow = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 640, height: 373), styleMask: [.borderless], backing: .buffered, defer: true)
         ctlWindow.titleVisibility = .hidden
         ctlWindow.appearance = NSAppearance(named: .darkAqua)
         ctl.session = s; ctl.labels = false
@@ -327,8 +327,6 @@ final class FilmRecorder {
         root.advance()
         if root.needsLayout { root.layoutSubtreeIfNeeded() }
         // the app, as it is
-        ctx.setFillColor(Theme.panel.cgColor)
-        ctx.addPath(CGPath(roundedRect: cg(root.panel.frame), cornerWidth: 6, cornerHeight: 6, transform: nil)); ctx.fillPath()
         drawView(root, in: cg(root.bounds), ctx)
         // the pictures: the same crops of the same decoded frame the window shows
         if let pb = s.engine.buffer {
@@ -365,8 +363,6 @@ final class FilmRecorder {
         let hr = root.timeline.headRect.offsetBy(dx: root.timeline.frame.minX, dy: root.timeline.frame.minY)
         ctx.setFillColor(Theme.text.cgColor); ctx.fill(cg(hr))
         // below: the hole for the filmed console, and the drawn controller with what the hands do
-        let top = FilmRecorder.appH
-        ctx.setFillColor(NSColor.black.cgColor); ctx.fill(CGRect(x: 0, y: FilmRecorder.H - top - 1, width: FilmRecorder.W, height: 1))
         let camR = cg(FilmRecorder.cam), ctlR = cg(FilmRecorder.ctlRect)
         ctx.setFillColor(Theme.panel.cgColor)
         ctx.addPath(CGPath(roundedRect: camR, cornerWidth: 8, cornerHeight: 8, transform: nil)); ctx.fillPath()
@@ -374,14 +370,16 @@ final class FilmRecorder {
         drawView(ctl, in: ctlR, ctx)
         let g = NSGraphicsContext(cgContext: ctx, flipped: false)
         NSGraphicsContext.saveGraphicsState(); NSGraphicsContext.current = g
-        func text(_ t: String, _ x: CGFloat, _ font: NSFont, _ c: NSColor) {
+        func text(_ t: String, _ x: CGFloat, top: CGFloat, _ font: NSFont, _ c: NSColor, centre: Bool) {
             let a = NSAttributedString(string: t, attributes: [.font: font, .foregroundColor: c])
-            a.draw(at: NSPoint(x: x - a.size().width / 2, y: FilmRecorder.H - top - 25))
+            a.draw(at: NSPoint(x: centre ? x - a.size().width / 2 : x, y: FilmRecorder.H - top - a.size().height))
         }
-        if !caption.isEmpty, now < captionUntil { text(caption, FilmRecorder.W / 2, Theme.font(15, .medium), Theme.accent2) }
-        else {
-            text("The console, filmed", FilmRecorder.cam.midX, Theme.font(13, .medium), Theme.muted)
-            text("What the hands do", FilmRecorder.ctlRect.midX, Theme.font(13, .medium), Theme.muted)
+        text("The console, filmed", FilmRecorder.cam.minX, top: FilmRecorder.cam.minY - 21, Theme.font(12, .medium), Theme.muted, centre: false)
+        text("The same console, drawn: what the hands do", FilmRecorder.ctlRect.minX, top: FilmRecorder.ctlRect.minY - 19, Theme.font(12, .medium), Theme.muted, centre: false)
+        // captions live in the quiet band between the picture and the song
+        if !caption.isEmpty, now < captionUntil {
+            let band = (root.programme.frame.maxY + root.timeline.frame.minY) / 2
+            text(caption, root.programme.frame.midX, top: band - 12, Theme.font(19, .medium), Theme.accent2, centre: true)
         }
         NSGraphicsContext.restoreGraphicsState()
     }
