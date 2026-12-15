@@ -143,8 +143,12 @@ final class ControllerView: NSView {
 
     private func place(_ pad: Int, _ ctl: Ctl?, hand: Int) -> NSPoint {
         if pad >= 0, let h = hits.first(where: { $0.pad == pad }) { return NSPoint(x: h.rect.midX, y: h.rect.midY) }
-        if let c = ctl, let h = hits.first(where: { $0.ctl == c && $0.pad < 0 }) { return NSPoint(x: h.rect.midX, y: h.rect.midY) }
-        return NSPoint(x: hand == 0 ? 262 : 1037, y: 700)          // resting below the pads
+        if let c = ctl, let h = hits.first(where: { $0.ctl == c && $0.pad < 0 }) {
+            // on the crossfader the finger rides on the cap
+            if c == .crossfader { return NSPoint(x: h.rect.minX + 19 + (h.rect.width - 38) * CGFloat(session?.values[.crossfader] ?? 0), y: h.rect.midY) }
+            return NSPoint(x: h.rect.midX, y: h.rect.midY)
+        }
+        return NSPoint(x: hand == 1 ? 1037 : (hand == 2 ? 60 : 262), y: 700)          // resting below the pads
     }
     private func drawFingers(_ ctx: CGContext) {
         guard let list = fingers?(), !list.isEmpty else { return }

@@ -18,7 +18,6 @@ final class Performer {
     private var client = MIDIClientRef(), src = MIDIEndpointRef()
     private var timer: DispatchSourceTimer?
     private let q = DispatchQueue(label: "videodj.performer", qos: .userInteractive)
-    private var planCuts: [[Int]] = [], planFlashes: [[Int]] = []
     private var stopAt: Double? = nil
     private var stopSent = false
     private var started = false, finished = false
@@ -27,6 +26,7 @@ final class Performer {
     private var source = "", made = ""
     private var late: [Double] = []
     private var poll: Timer?
+    private var lastFaderNote = -100.0
     var recorder: FilmRecorder?
     var reportURL: URL?
     var onDone: (([String: Any]) -> Void)?
@@ -45,42 +45,72 @@ final class Performer {
         _ = MIDIPacketListAdd(&pl, 1024, p, mach_absolute_time(), b.count, b)
         MIDIReceived(src, &pl)
     }
-    private static func merged(_ segs: [Seg]) -> [[Int]] {
-        var out: [[Int]] = []
-        for g in segs where out.last?[1] != g.a { out.append([g.f, g.a]) }
-        return out
+    private var planBase: [Int] = [], planFlash: [Int] = [], planFades: [Int: Int] = [:]
+    private var startF = 0, endF = 0
+    private var fades: [(Double, Double)] = []          // when the left hand is on the crossfader, film seconds
+    private var firstAngle = 0
+
+    private static func perFrame(_ doc: Doc) -> (base: [Int], flash: [Int], fades: [Int: Int]) {
+        var base = [Int](repeating: -1, count: doc.frames), flash = [Int](repeating: -1, count: doc.frames), fd: [Int: Int] = [:]
+        for g in doc.segs { for f in max(0, g.f)..<min(doc.frames, g.end) { base[f] = g.a }; if g.fade > 0 { fd[g.f] = g.fade } }
+        for x in doc.flashes { for f in max(0, x.f)..<min(doc.frames, x.end) { flash[f] = x.a } }
+        return (base, flash, fd)
     }
 
     /// Reads the plan from a version of the edit and makes a new, empty version to play into.
-    func prepare(from version: String, seconds: Double?) -> String? {
+    /// from / seconds: only a stretch of the film (a test); nil = the whole film.
+    func prepare(from version: String, start: Double?, seconds: Double?) -> String? {
         let doc = session.doc
         guard session.engine.loaded else { return "the project is not loaded" }
         guard doc.edit.versions[version] != nil else { return "there is no version named \(version)" }
         doc.switchVersion(version)
         let fps = doc.fps.value
-        let limit = seconds.map { Int($0 * fps) } ?? doc.frames
-        planCuts = Performer.merged(doc.segs).filter { $0[0] < limit }
-        var fl: [(contact: Int, f: Int, end: Int, a: Int)] = []
+        startF = min(doc.frames - 1, max(0, Int((start ?? 0) * fps)))
+        endF = seconds.map { min(doc.frames, startF + Int($0 * fps)) } ?? doc.frames
+        let plan = Performer.perFrame(doc)
+        planBase = plan.base; planFlash = plan.flash; planFades = plan.fades
+        firstAngle = planBase[startF]
+        events = []; fades = []
+        var faderAt = 0.0
+        var last = firstAngle
+        for g in doc.segs where g.f > startF && g.f < endF - 2 && g.a != last {
+            last = g.a
+            let p = doc.pad(ofAngle: g.a); if p < 0 || p > 7 { return "angle \(g.a) has no left pad" }
+            let t = (Double(g.f) + 0.5) / fps
+            if g.fade > 0, g.f + g.fade < endF - 2 {
+                // a dissolve: the angle is made NEXT (CUE held, pad), then the crossfader is drawn across for as long as the dissolve lasts
+                events.append(Ev(t: t - 1.0, bytes: [0x91, 0x06, 0x7F], pad: -1, ctl: .cueL, hand: 2, down: true))
+                events.append(Ev(t: t - 0.75, bytes: [0x96, UInt8(p), 0x7F], pad: p, ctl: nil, hand: 0, down: true))
+                events.append(Ev(t: t - 0.75 + Performer.hold, bytes: [0x96, UInt8(p), 0x00], pad: p, ctl: nil, hand: 0, down: false))
+                events.append(Ev(t: t - 0.45, bytes: [0x91, 0x06, 0x00], pad: -1, ctl: .cueL, hand: 2, down: false))
+                let t1 = (Double(g.f + g.fade) + 0.5) / fps
+                let n = max(2, Int((t1 - t) / 0.02))
+                for k in 0...n {
+                    let m = k == n ? 1.0 : 0.03 + (0.97 - 0.03) * Double(k) / Double(n)
+                    let v = faderAt < 0.5 ? m : 1 - m
+                    let x = Int((v * 16383).rounded())
+                    let tt = k == n ? t1 : t + (t1 - t) * Double(k) / Double(n)
+                    events.append(Ev(t: tt, bytes: [0xB0, 0x00, UInt8(x >> 7)], pad: -1, ctl: .crossfader, hand: 3, down: false))
+                    events.append(Ev(t: tt, bytes: [0xB0, 0x20, UInt8(x & 0x7F)], pad: -1, ctl: .crossfader, hand: 3, down: false))
+                }
+                faderAt = faderAt < 0.5 ? 1 : 0
+                fades.append((t, t1))
+            } else {
+                events.append(Ev(t: t, bytes: [0x96, UInt8(p), 0x7F], pad: p, ctl: nil, hand: 0, down: true))
+                events.append(Ev(t: t + Performer.hold, bytes: [0x96, UInt8(p), 0x00], pad: p, ctl: nil, hand: 0, down: false))
+            }
+        }
         for s in doc.sections where s.chosen >= 0 && s.chosen < s.takes.count {
-            for x in s.takes[s.chosen].flashes where x.contact < limit - 4 { fl.append((x.contact, x.f, x.f + x.len, doc.angleIndex(x.angle))) }
+            for x in s.takes[s.chosen].flashes where x.f > startF + 2 && x.f + x.len < endF - 2 {
+                let p = doc.pad(ofAngle: doc.angleIndex(x.angle)); if p < 0 || p > 7 { return "the flash angle has no pad" }
+                let t = (Double(x.contact) + 0.5) / fps
+                events.append(Ev(t: t, bytes: [0x97, UInt8(p), 0x7F], pad: 8 + p, ctl: nil, hand: 1, down: true))
+                events.append(Ev(t: t + Performer.hold, bytes: [0x97, UInt8(p), 0x00], pad: 8 + p, ctl: nil, hand: 1, down: false))
+            }
         }
-        fl.sort { $0.f < $1.f }
-        planFlashes = fl.map { [$0.f, $0.end, $0.a] }
-        events = []
-        for c in planCuts.dropFirst() {
-            let p = doc.pad(ofAngle: c[1]); if p < 0 || p > 7 { return "angle \(c[1]) has no left pad" }
-            let t = (Double(c[0]) + 0.5) / fps
-            events.append(Ev(t: t, bytes: [0x96, UInt8(p), 0x7F], pad: p, ctl: nil, hand: 0, down: true))
-            events.append(Ev(t: t + Performer.hold, bytes: [0x96, UInt8(p), 0x00], pad: p, ctl: nil, hand: 0, down: false))
-        }
-        for x in fl {
-            let p = doc.pad(ofAngle: x.a); if p < 0 || p > 7 { return "the flash angle has no pad" }
-            let t = (Double(x.contact) + 0.5) / fps
-            events.append(Ev(t: t, bytes: [0x97, UInt8(p), 0x7F], pad: 8 + p, ctl: nil, hand: 1, down: true))
-            events.append(Ev(t: t + Performer.hold, bytes: [0x97, UInt8(p), 0x00], pad: 8 + p, ctl: nil, hand: 1, down: false))
-        }
-        events.sort { $0.t < $1.t }
-        stopAt = seconds
+        // in the order of time; at the same moment the high part of a fader value goes before its low part
+        events = events.enumerated().sorted { ($0.element.t, $0.offset) < ($1.element.t, $1.offset) }.map { $0.element }
+        stopAt = seconds == nil ? nil : Double(endF) / fps
         source = version
         made = doc.newEmptyVersion("Performance")
         return nil
@@ -111,7 +141,7 @@ final class Performer {
         s.midi.ignoreDevice = true; s.midi.echo = true; s.midi.allPadModes = true
         s.stop(); s.selected = -1; s.next = -1
         s.setTempo(1); s.flashBefore = 3; s.flashAfter = 3; s.snap = .off; s.latencyMs = 0; s.padMode = .cut; s.overdub = true
-        s.engine.seek(frame: 0)
+        s.engine.seek(frame: startF)
         app.root.controller.fingers = { [weak self] in self?.fingers() ?? [] }
         recorder?.ctl.fingers = app.root.controller.fingers
         after(1.2) {
@@ -119,8 +149,7 @@ final class Performer {
                 self.after(0.8) {
                     // the whole song in one go: SONG, the first angle, PLAY
                     self.tap([0x92, 0x11], ctl: .mode3R, hand: 1) {
-                        let first = self.planCuts.first?[1] ?? 0
-                        let p = max(0, s.doc.pad(ofAngle: first))
+                        let p = max(0, s.doc.pad(ofAngle: self.firstAngle))
                         self.tap([0x96, UInt8(p)], pad: p, hand: 0) {
                             self.tap([0x92, 0x07], ctl: .playR, hand: 1) {
                                 self.manual = [:]
@@ -150,6 +179,7 @@ final class Performer {
         while sent < events.count, events[sent].t <= st {
             send(events[sent].bytes)
             if events[sent].down { late.append(st - events[sent].t) }
+            if events[sent].ctl == .crossfader, let r = recorder, st - lastFaderNote > 6 { lastFaderNote = st; DispatchQueue.main.async { r.note("A dissolve: the left hand draws the crossfader. A fader has no light: see the drawing.", 5) } }
             sent += 1
         }
         if let end = stopAt, st >= end, !stopSent { stopSent = true; send([0x92, 0x07, 0x7F]); send([0x92, 0x07, 0x00]) }
@@ -167,7 +197,7 @@ final class Performer {
         if !started || finished { return [0, 1].map { manual[$0] ?? ControllerView.Finger(hand: $0) } }
         let st = session.engine.songTime(atHost: CACurrentMediaTime())
         var out: [ControllerView.Finger] = []
-        for hand in 0..<2 {
+        for hand in 0..<3 {
             var prev: Ev? = nil, nxt: Ev? = nil
             // the events are in order of time: the last press before now and the first after it
             var lo = 0, hi = events.count
@@ -180,6 +210,8 @@ final class Performer {
             if let p = prev { f.fromPad = p.pad; f.fromCtl = p.ctl; f.toPad = p.pad; f.toCtl = p.ctl; f.down = st - p.t < Performer.hold }
             if let n = nxt, n.t - st < 0.32 { f.toPad = n.pad; f.toCtl = n.ctl; f.k = CGFloat(1 - (n.t - st) / 0.32) }
             else if prev == nil { f.k = 0 }
+            if hand == 2 { if f.down || (nxt != nil && f.k < 1) { out.append(f) }; continue }       // the thumb shows only for CUE
+            if hand == 0, let fd = fades.first(where: { st >= $0.0 - 0.3 && st <= $0.1 + 0.25 }) { f = ControllerView.Finger(hand: 0, toCtl: .crossfader, k: 1, down: st >= fd.0) }
             out.append(f)
         }
         return out
@@ -187,29 +219,28 @@ final class Performer {
 
     private func finish() {
         let doc = session.doc
-        let gotCuts = Performer.merged(doc.segs)
-        var gotFl: [[Int]] = doc.flashes.map { [$0.f, $0.end, $0.a] }
-        if let lim = stopAt { let n = Int(lim * doc.fps.value); gotFl = gotFl.filter { $0[0] < n } }
+        let got = Performer.perFrame(doc)
         var diffs: [String] = []
-        for i in 0..<max(planCuts.count, gotCuts.count) {
-            let a = i < planCuts.count ? planCuts[i] : nil, b = i < gotCuts.count ? gotCuts[i] : nil
-            if a != b { diffs.append("cut \(i + 1): planned \(a.map { "frame \($0[0]) angle \($0[1])" } ?? "none"), played \(b.map { "frame \($0[0]) angle \($0[1])" } ?? "none")") }
+        var baseWrong = 0, flashWrong = 0
+        for f in startF..<min(endF, doc.frames, planBase.count) {
+            if got.base[f] != planBase[f] { baseWrong += 1; if diffs.count < 40, f == startF || got.base[f - 1] == planBase[f - 1] { diffs.append("from frame \(f): the plan shows angle \(planBase[f]), the performance angle \(got.base[f])") } }
+            if got.flash[f] != planFlash[f] { flashWrong += 1; if diffs.count < 40, f == startF || got.flash[f - 1] == planFlash[f - 1] { diffs.append("from frame \(f): the plan flashes \(planFlash[f]), the performance \(got.flash[f])") } }
         }
-        for i in 0..<max(planFlashes.count, gotFl.count) {
-            let a = i < planFlashes.count ? planFlashes[i] : nil, b = i < gotFl.count ? gotFl[i] : nil
-            if a != b { diffs.append("flash \(i + 1): planned \(a.map { "frames \($0[0])-\($0[1]) angle \($0[2])" } ?? "none"), played \(b.map { "frames \($0[0])-\($0[1]) angle \($0[2])" } ?? "none")") }
-        }
+        var fadeWrong = 0
+        for (f, n) in planFades where f > startF && f + n < endF - 2 { if got.fades[f] != n { fadeWrong += 1; diffs.append("dissolve at frame \(f): planned \(n) frames, played \(got.fades[f].map { "\($0)" } ?? "a cut")") } }
+        let total = baseWrong + flashWrong + fadeWrong
         let worst = late.max() ?? 0
-        var rep: [String: Any] = ["source": source, "played_into": made, "planned_cuts": planCuts.count, "played_cuts": gotCuts.count,
-                                  "planned_flashes": planFlashes.count, "played_flashes": gotFl.count, "differences": diffs.count,
-                                  "first_differences": Array(diffs.prefix(40)), "clean": diffs.isEmpty, "presses": late.count,
+        var rep: [String: Any] = ["source": source, "played_into": made, "from_frame": startF, "to_frame": endF, "frames_compared": max(0, endF - startF),
+                                  "frames_with_another_angle": baseWrong, "frames_with_another_flash": flashWrong, "dissolves_of_another_length": fadeWrong,
+                                  "dissolves": fades.count, "differences": total,
+                                  "first_differences": diffs, "clean": total == 0, "presses": late.count,
                                   "latest_press_ms": (worst * 1000).rounded(), "marks": marks, "fps": doc.fps.value,
                                   "lead_frames": Int((doc.project.leadIn * doc.fps.value).rounded()), "song": doc.project.songPath]
         let done: () -> Void = {
             if let u = self.reportURL, let d = try? JSONSerialization.data(withJSONObject: rep, options: [.prettyPrinted]) { try? d.write(to: u) }
             self.session.midi.echo = false; self.session.midi.ignoreDevice = false
             self.app.root.controller.fingers = nil
-            self.session.say(diffs.isEmpty ? "The performance is the planned edit, frame for frame" : "The performance differs from the plan in \(diffs.count) places")
+            self.session.say(total == 0 ? "The performance is the planned edit, frame for frame" : "The performance differs from the plan in \(total) frames")
             self.onDone?(rep)
         }
         if let r = recorder {
@@ -260,6 +291,9 @@ final class FilmRecorder {
         root.layoutSubtreeIfNeeded()
         s.doc.onChange.append { [weak self] in self?.docGen += 1 }
     }
+
+    /// a caption from now, for some seconds
+    func note(_ text: String, _ seconds: Double) { let t = CACurrentMediaTime() - t0; captions.insert((t, t + seconds, text), at: 0) }
 
     func start(to url: URL) throws {
         try? FileManager.default.removeItem(at: url)

@@ -5,7 +5,7 @@ import AppKit
 import AVFoundation
 import UniformTypeIdentifiers
 
-let VERSION = 6
+let VERSION = 7
 let APP_NAME = "Video DJ (Mantra)"
 
 @main
@@ -54,7 +54,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             else if let last = UserDefaults.standard.string(forKey: "lastProject"), FileManager.default.fileExists(atPath: last) { open(URL(fileURLWithPath: last)) }
             if let v = performing {
                 if args.contains("--silent") { session.engine.volume = 0 }
-                startPerformance(version: v, record: arg("--record"), seconds: arg("--seconds").flatMap { Double($0) }, quit: args.contains("--quit"))
+                startPerformance(version: v, record: arg("--record"), start: arg("--from").flatMap { Double($0) }, seconds: arg("--seconds").flatMap { Double($0) }, quit: args.contains("--quit"))
             } else { Updater.checkAtStart() }
         }
     }
@@ -110,13 +110,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var performer: Performer?
     var driveTimer: Timer?
     var activity: NSObjectProtocol?
-    func startPerformance(version: String, record: String?, seconds: Double?, quit: Bool) {
+    func startPerformance(version: String, record: String?, start: Double?, seconds: Double?, quit: Bool) {
         activity = ProcessInfo.processInfo.beginActivity(options: [.userInitiated, .latencyCritical, .idleDisplaySleepDisabled], reason: "a performance is played")
         // a window behind others gets no screen refresh calls: the same step from a clock
         let t = Timer(timeInterval: 1.0 / 100, repeats: true) { [weak self] _ in self?.root.advance() }
         RunLoop.main.add(t, forMode: .common); driveTimer = t
         let p = Performer(app: self); performer = p
-        if let e = p.prepare(from: version, seconds: seconds) {
+        if let e = p.prepare(from: version, start: start, seconds: seconds) {
             NSLog("[VideoDJ] performance: %@", e); session.say("The performance cannot start: \(e)")
             if quit { NSApp.terminate(nil) }
             return
