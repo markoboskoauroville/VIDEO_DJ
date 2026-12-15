@@ -83,13 +83,33 @@ def frame_map(J, g, fps, N, lead_f, src_frames):
     for i, it in enumerate(base):
         if it.get("angle") == g["id"] and it.get("source_frame") is not None and it.get("song"):
             # while the next piece dissolves in, this one is still seen: its own frames run on under the dissolve
+            # (a piece that already runs on past the start of the next one needs nothing added)
             tail = 0.0
-            if i + 1 < len(base) and base[i + 1].get("angle") != g["id"]:
+            if i + 1 < len(base) and base[i + 1].get("angle") != g["id"] and base[i + 1].get("song"):
                 tail = fade_seconds(base[i + 1]); tail = -tail / fps if tail < 0 else tail
+                tail = max(0.0, tail - max(0.0, float(it["song"][1]) - float(base[i + 1]["song"][0])))
             lay(it["song"][0], it["song"][1] + tail, src0=int(it["source_frame"]))
     for it in e.get("overlay") or []:
         if it.get("angle") == g["id"] and it.get("source_frame") is not None and it.get("song"): lay(it["song"][0], it["song"][1], src0=int(it["source_frame"]))
     return [x if 0 <= x < src_frames else -1 for x in m]
+
+def under_map(J, g, fps, N, lead_f, src_frames):
+    """A dissolve between two places of the SAME angle cannot be made by the player from two tiles: it is laid into the tile.
+    Returns (film frame -> source frame of the picture that leaves, -1 = none; windows [(first frame, frames)])."""
+    u = [-1] * N; wins = []
+    base = (J.get("edit") or {}).get("base") or []
+    for i in range(1, len(base)):
+        p, c = base[i - 1], base[i]
+        if not (p.get("angle") == c.get("angle") == g["id"] and p.get("song") and c.get("song") and p.get("source_frame") is not None): continue
+        fd = fade_seconds(c); fd = int(round(-fd)) if fd < 0 else int(round(fd * fps))
+        if fd <= 0: continue
+        a_prev = int(round(p["song"][0] * fps)) + lead_f; a = int(round(c["song"][0] * fps)) + lead_f
+        first = max(0, a); n = 0
+        for F in range(first, min(N, a + fd)):
+            x = int(p["source_frame"]) + (F - a_prev)
+            if 0 <= x < src_frames: u[F] = x; n += 1
+        if n: wins.append((first, fd))
+    return u, wins
 
 def runs(m):
     out = []
@@ -154,7 +174,8 @@ def main():
     if not os.path.exists(black):
         subprocess.run([ff, "-y", "-v", "error", "-f", "lavfi", "-i", "color=black:s=%dx%d:r=%d/%d" % (src_w, src_h, fps_n, fps_d), "-frames:v", "250", "-pix_fmt", "yuv420p"] + enc + [black], check=True)
     maps = [frame_map(J, g, fps, N, lead_f, counts[i]) for i, g in enumerate(angles)]
-    mkey = hashlib.sha1(json.dumps([keys, maps, cols, rows, tile_h, 4]).encode()).hexdigest()[:12]
+    unders = [under_map(J, g, fps, N, lead_f, counts[i]) for i, g in enumerate(angles)]
+    mkey = hashlib.sha1(json.dumps([keys, maps, unders, cols, rows, tile_h, 5]).encode()).hexdigest()[:12]
     mosaic = os.path.join(out, "mosaic.mp4"); mj = os.path.join(out, "mosaic.json")
     st = os.stat(a[0]); stamp = "%d-%d" % (int(st.st_mtime), st.st_size)      # which state of the angles file this was laid from
     done = False
@@ -179,8 +200,34 @@ def main():
                         L.write("file %s\ninpoint %.6f\noutpoint %.6f\n" % (q(black if s0 < 0 else files[i]), (b + 0.2) / fps, (b + k - 0.3) / fps))
                         c -= k
             cmd += ["-f", "concat", "-safe", "0", "-i", lst]
+        def concat_list(name, m, src):
+            with open(name, "w") as L:
+                L.write("ffconcat version 1.0\n")
+                for s0, c in runs(m):
+                    while c > 0:
+                        k = min(c, 250) if s0 < 0 else c
+                        b = 0 if s0 < 0 else s0
+                        L.write("file %s\ninpoint %.6f\noutpoint %.6f\n" % (q(black if s0 < 0 else src), (b + 0.2) / fps, (b + k - 0.3) / fps))
+                        c -= k
+        extra = {}
+        for i, g in enumerate(angles):
+            if unders[i][1]:
+                lst = os.path.join(out, "lay_%s_under.ffconcat" % g["id"])
+                concat_list(lst, unders[i][0], files[i])
+                extra[i] = n + len(extra)
+                cmd += ["-f", "concat", "-safe", "0", "-i", lst]
         # frames are counted, never timed: each tile is numbered 0, 1, 2 ... in the order it is laid
-        fc = ";".join("[%d:v]setpts=N/(%d/%d)/TB,scale=%d:%d:flags=bicubic[t%d]" % (i, fps_n, fps_d, tile_w, tile_h, i) for i in range(n)) + ";"
+        parts = []
+        for i in range(n):
+            if i not in extra:
+                parts.append("[%d:v]setpts=N/(%d/%d)/TB,scale=%d:%d:flags=bicubic[t%d]" % (i, fps_n, fps_d, tile_w, tile_h, i)); continue
+            # the share of the picture that leaves, frame by frame: the same straight line the player draws between two angles
+            K = "+".join("between(N,%d,%d)*(1-(N-%d+1)/%d)" % (a, a + L - 1, a, L + 1) for a, L in unders[i][1])
+            en = "+".join("between(n,%d,%d)" % (a, a + L - 1) for a, L in unders[i][1])
+            parts.append("[%d:v]setpts=N/(%d/%d)/TB,scale=%d:%d:flags=bicubic,format=yuv420p[m%d]" % (i, fps_n, fps_d, tile_w, tile_h, i))
+            parts.append("[%d:v]setpts=N/(%d/%d)/TB,scale=%d:%d:flags=bicubic,format=yuv420p[u%d]" % (extra[i], fps_n, fps_d, tile_w, tile_h, i))
+            parts.append("[m%d][u%d]blend=all_expr='A*(1-(%s))+B*(%s)':enable='%s'[t%d]" % (i, i, K, K, en, i))
+        fc = ";".join(parts) + ";"
         if n == 1: fc += "[t0]copy[v]"
         else:
             layout = "|".join("%d_%d" % ((i % cols) * tile_w, (i // cols) * tile_h) for i in range(n))
