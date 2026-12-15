@@ -363,8 +363,11 @@ final class Doc {
         return p
     }
 
+    /// film frames in which each angle's tile holds a picture, as the playing file was laid (an edit piece may lie outside the angle's own stretch)
+    var laid: [String: [[Int]]] = [:]
     func covers(angle a: Int, frame f: Int) -> Bool {
         guard a >= 0, a < project.angles.count else { return false }
+        if let runs = laid[project.angles[a].id] { return runs.contains { $0.count == 2 && f >= $0[0] && f < $0[1] } }
         let c = project.angles[a].covers, t = fps.time(f)
         return c.count == 2 && t >= c[0] - 1e-6 && t < c[1]
     }

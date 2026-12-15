@@ -70,6 +70,8 @@ final class TimelineView: NSView {
     }
 
     var headRect: CGRect { head.frame }
+    /// a film draws the head itself, on top of a kept picture of the rest
+    var headHidden: Bool { get { head.isHidden } set { head.isHidden = newValue } }
     func setPlayhead(frame f: Int) {
         let px = x(f)
         let r = CGRect(x: (px - 1).rounded(), y: 4, width: 2, height: bounds.height - 8)

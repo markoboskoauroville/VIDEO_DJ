@@ -5,7 +5,7 @@ import AppKit
 import AVFoundation
 import UniformTypeIdentifiers
 
-let VERSION = 12
+let VERSION = 13
 let APP_NAME = "Video DJ (Mantra)"
 
 @main
@@ -178,6 +178,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         var ok = FileManager.default.fileExists(atPath: mos.path) && FileManager.default.fileExists(atPath: lay.path)
         if ok, let j = try? JSONSerialization.jsonObject(with: Data(contentsOf: lay)) as? [String: Any] {
             ok = (j["angles"] as? [String]) == doc.project.angles.map { $0.id }
+            if ok, let p = j["picture"] as? [String: [[Int]]] { doc.laid = p }
             // laid from another state of the angles file (a corrected sync): the builder looks again; it is quick when nothing in the picture changed
             if ok, buildIfMissing, builder == nil, !CommandLine.arguments.contains("--keep-picture"), !doc.project.anglesFile.isEmpty, (j["stamp"] as? String) != Project.stamp(doc.project.anglesFile) { relayQuietly() }
         }

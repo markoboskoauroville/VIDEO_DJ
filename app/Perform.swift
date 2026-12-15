@@ -143,12 +143,13 @@ final class Performer {
         s.setTempo(1); s.flashBefore = 3; s.flashAfter = 3; s.snap = .off; s.latencyMs = 0; s.padMode = .cut; s.overdub = true
         s.engine.seek(frame: startF)
         // the crossfader of the performance starts at the left end, wherever the real one stands (it is not read meanwhile)
-        after(0.3) { self.send([0xB0, 0x00, 0x00]); self.send([0xB0, 0x20, 0x00]) }
         app.root.controller.fingers = { [weak self] in self?.fingers() ?? [] }
         recorder?.ctl.fingers = app.root.controller.fingers
         after(1.2) {
             self.pattern("start") {
                 self.after(0.8) {
+                    // the crossfader of the performance starts at the left end, wherever the real one stands (it is not read meanwhile)
+                    s.next = -1; self.send([0xB0, 0x00, 0x00]); self.send([0xB0, 0x20, 0x00])
                     // the whole song in one go: SONG, the first angle, PLAY
                     self.tap([0x92, 0x11], ctl: .mode3R, hand: 1) {
                         let p = max(0, s.doc.pad(ofAngle: self.firstAngle))
@@ -375,12 +376,14 @@ final class FilmRecorder {
         if key != chromeKey || chrome == nil, let c = bitmap(Int(W), Int(H)) {
             chromeKey = key; tlGen = -1
             c.setFillColor(Theme.bg.cgColor); c.fill(full)
+            root.timeline.headHidden = true
             drawView(root, in: cg(root.bounds), c)
             if let i = c.makeImage() { chrome = CIImage(cgImage: i) }
         }
         let tf = root.timeline.frame
         if tlGen != docGen || tlImage == nil, tf.width >= 1, tf.height >= 1, let c = bitmap(Int(tf.width), Int(tf.height)) {
             tlGen = docGen
+            root.timeline.headHidden = true
             drawView(root.timeline, in: CGRect(origin: .zero, size: tf.size), c)
             if let i = c.makeImage() { tlImage = CIImage(cgImage: i).transformed(by: CGAffineTransform(translationX: cg(tf).minX, y: cg(tf).minY)) }
         }

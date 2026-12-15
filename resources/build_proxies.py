@@ -177,12 +177,21 @@ def main():
     unders = [under_map(J, g, fps, N, lead_f, counts[i]) for i, g in enumerate(angles)]
     mkey = hashlib.sha1(json.dumps([keys, maps, unders, cols, rows, tile_h, 5]).encode()).hexdigest()[:12]
     mosaic = os.path.join(out, "mosaic.mp4"); mj = os.path.join(out, "mosaic.json")
+    picture = {}          # film frames [from, to) in which each tile holds a picture: the player allows a cut only there
+    for i, g in enumerate(angles):
+        F = 0; rr = []
+        for s0, c in runs(maps[i]):
+            if s0 >= 0:
+                if rr and rr[-1][1] == F: rr[-1][1] = F + c
+                else: rr.append([F, F + c])
+            F += c
+        picture[g["id"]] = rr
     st = os.stat(a[0]); stamp = "%d-%d" % (int(st.st_mtime), st.st_size)      # which state of the angles file this was laid from
     done = False
     if not force and os.path.exists(mosaic) and os.path.exists(mj):
         try:
             old = json.load(open(mj)); done = old.get("key") == mkey
-            if done and old.get("stamp") != stamp: old["stamp"] = stamp; json.dump(old, open(mj, "w"), indent=1)
+            if done and (old.get("stamp") != stamp or old.get("picture") != picture): old["stamp"] = stamp; old["picture"] = picture; json.dump(old, open(mj, "w"), indent=1)
         except Exception: done = False
     if not done:
         W, H = cols * tile_w, rows * tile_h
@@ -244,7 +253,7 @@ def main():
             print("ERROR the picture of all angles has %d frames, wanted %d" % (got, N), flush=True); sys.exit(1)
         os.replace(tmp, mosaic)
         json.dump({"key": mkey, "cols": cols, "rows": rows, "tile_w": tile_w, "tile_h": tile_h, "frames": N, "fps": [fps_n, fps_d], "lead_frames": lead_f, "stamp": stamp,
-                   "angles": [g["id"] for g in angles], "codec": "hevc" if hevc else "h264"}, open(mj, "w"), indent=1)
+                   "angles": [g["id"] for g in angles], "codec": "hevc" if hevc else "h264", "picture": picture}, open(mj, "w"), indent=1)
     say(1.0, "ready")
     print("DONE " + mosaic, flush=True)
 
