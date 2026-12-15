@@ -313,6 +313,8 @@ final class FilmRecorder {
         guard w.startWriting() else { throw Err("the film cannot be written: \(w.error?.localizedDescription ?? "")") }
         w.startSession(atSourceTime: .zero)
         writer = w; input = i; adaptor = a
+        // the first drawing is the slow one (everything is made for the first time): it happens before the clock starts
+        if let pool = a.pixelBufferPool { var w0: CVPixelBuffer?; CVPixelBufferPoolCreatePixelBuffer(nil, pool, &w0); if let b = w0 { t0 = CACurrentMediaTime(); render(into: b, now: t0); render(into: b, now: t0) } }
         t0 = CACurrentMediaTime(); lastK = -1; written = 0
         let t = Timer(timeInterval: 0.005, repeats: true) { [weak self] _ in self?.step() }
         RunLoop.main.add(t, forMode: .common)
@@ -383,7 +385,12 @@ final class FilmRecorder {
         let W = FilmRecorder.W, H = FilmRecorder.H
         let full = CGRect(x: 0, y: 0, width: W, height: H)
         root.advance()
-        if root.needsLayout { root.layoutSubtreeIfNeeded(); chromeKey = "" }
+        if root.needsLayout {
+            // only a layout that really moved something asks for the still parts again
+            let before = "\(root.timeline.frame)\(root.programme.frame)\(root.transport.frame)\(root.multiview.frame)"
+            root.layoutSubtreeIfNeeded()
+            if before != "\(root.timeline.frame)\(root.programme.frame)\(root.transport.frame)\(root.multiview.frame)" { chromeKey = "" }
+        }
         let key = "\(s.doc.edit.current)|\(s.selected)|\(s.lanesOpen)|\(s.playMode)|\(s.padMode)|\(s.overdub)|\(s.snap)|\(s.rate)|\(s.doc.project.name)|\(s.doc.padAngles.count)|\(s.engine.loaded)"
         if key != chromeKey || chrome == nil, let c = bitmap(Int(W), Int(H)) {
             chromeKey = key; tlGen = -1
