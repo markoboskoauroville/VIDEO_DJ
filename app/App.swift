@@ -5,7 +5,7 @@ import AppKit
 import AVFoundation
 import UniformTypeIdentifiers
 
-let VERSION = 2
+let VERSION = 3
 let APP_NAME = "Video DJ (Mantra)"
 
 @main
@@ -176,6 +176,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         var ok = FileManager.default.fileExists(atPath: mos.path) && FileManager.default.fileExists(atPath: lay.path)
         if ok, let j = try? JSONSerialization.jsonObject(with: Data(contentsOf: lay)) as? [String: Any] {
             ok = (j["angles"] as? [String]) == doc.project.angles.map { $0.id }
+            // laid from another state of the angles file (a corrected sync): the builder looks again; it is quick when nothing in the picture changed
+            if ok, buildIfMissing, builder == nil, !doc.project.anglesFile.isEmpty, (j["stamp"] as? String) != Project.stamp(doc.project.anglesFile) { relayQuietly() }
         }
         guard ok else {
             if buildIfMissing { makeProxies() }
@@ -189,6 +191,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             session.say("The proxies cannot be played: \(error.localizedDescription)")
             return "error: \(error.localizedDescription)"
         }
+    }
+
+    /// The picture that exists is played meanwhile; when the builder made a new one, it is loaded.
+    func relayQuietly() {
+        guard builder == nil, let script = Bundle.main.path(forResource: "build_proxies", ofType: "py"),
+              let py = ["/opt/homebrew/bin/python3", "/usr/local/bin/python3", "/usr/bin/python3"].first(where: { FileManager.default.isExecutableFile(atPath: $0) }) else { return }
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: py)
+        p.arguments = [script, session.doc.project.anglesFile, session.doc.folder.path]
+        p.standardOutput = FileHandle.nullDevice; p.standardError = FileHandle.nullDevice
+        let mos = session.doc.folder.appendingPathComponent("proxy/mosaic.mp4")
+        let before = (try? FileManager.default.attributesOfItem(atPath: mos.path))?[.modificationDate] as? Date
+        p.terminationHandler = { [weak self] pr in
+            DispatchQueue.main.async {
+                self?.builder = nil
+                let after = (try? FileManager.default.attributesOfItem(atPath: mos.path))?[.modificationDate] as? Date
+                if pr.terminationStatus == 0, after != before, !(self?.session.playing ?? true) { self?.loadProxies(buildIfMissing: false); self?.session.say("The angles were laid again from the changed sync") }
+            }
+        }
+        do { try p.run(); builder = p } catch {}
     }
 
     @objc func makeProxies() {

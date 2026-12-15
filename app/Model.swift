@@ -42,6 +42,12 @@ struct Project: Codable {
     var sections: [SectionDef] = []
     var sectionsFrom: String = ""
     var anglesFile: String = ""
+    /// which state of the angles file this is: its time and size (the proxy builder writes the same words)
+    static func stamp(_ path: String) -> String {
+        let a = (try? FileManager.default.attributesOfItem(atPath: path)) ?? [:]
+        let t = (a[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0, n = (a[.size] as? NSNumber)?.intValue ?? 0
+        return "\(Int(t.rounded(.down)))-\(n)"
+    }
     var lead: Double? = nil                 // seconds of film before song second 0 (a lead-in); every time in this project is FILM time
     var songDuration: Double? = nil
     var leadIn: Double { lead ?? 0 }
@@ -179,6 +185,7 @@ struct EditFile: Codable, Equatable {
     var pads: [String] = []    // angle id on pad 1, 2, 3 ...
     var oneShift = 0           // beats by which the "one" of the bar is moved
     var sectionsSource = ""
+    var sourceStamp: String? = nil   // the state of the angles file the kept original was read from
 }
 
 /// One piece of the flattened base layer, for drawing, playing and export.
@@ -250,10 +257,15 @@ final class Doc {
         if let d = try? JSONEncoder.pretty.encode(p) { try? d.write(to: pj, options: .atomic) }
         save()
         // the sync's file may carry a finished edit: on the first opening it becomes "Edit 1", kept as the original, and he works on a copy
-        if fresh, !p.anglesFile.isEmpty, let d = try? Data(contentsOf: URL(fileURLWithPath: p.anglesFile)),
+        // When the file's edit changes later (a corrected sync), the kept original is read again; his own versions are never touched.
+        let stamp = p.anglesFile.isEmpty ? "" : Project.stamp(p.anglesFile)
+        let again = !fresh && edit.sourceStamp != nil && edit.sourceStamp != stamp && (edit.locked ?? []).contains("Edit 1")
+        if fresh || again, !p.anglesFile.isEmpty, let d = try? Data(contentsOf: URL(fileURLWithPath: p.anglesFile)),
            let j = try? JSONSerialization.jsonObject(with: d) as? [String: Any], let e = j["edit"] as? [String: Any], e["base"] != nil {
-            _ = try? importEdit(dict: e, name: "Edit 1")
+            _ = try? importEdit(dict: e, name: "Edit 1", replace: again)
+            edit.sourceStamp = stamp
             undoStack = []; redoStack = []
+            flatten(); save()
         }
     }
 
@@ -678,7 +690,7 @@ final class Doc {
     }
     /// Pieces: base [{t | song:[a,b], angle, fade}], overlay [{t | song:[a,b], len, angle, opacity, contact | contact_song_frame}]; times are SONG seconds.
     /// The own source in-point of a piece is not kept here: the proxy builder lays it into the angle's picture.
-    func importEdit(dict j: [String: Any], name: String) throws -> String {
+    func importEdit(dict j: [String: Any], name: String, replace: Bool = false) throws -> String {
         let lead = project.leadIn, leadF = Int((lead * fps.value).rounded())
         func span(_ o: [String: Any]) -> (Double, Double?)? {
             if let r = o["song"] as? [Any], r.count == 2, let a = Project.num(r[0]), let b = Project.num(r[1]) { return (a + lead, b - a) }
@@ -706,6 +718,7 @@ final class Doc {
         }
         guard n > 0 else { throw Err("the edit file has no pieces for the angles of this project") }
         for i in secs.indices { secs[i].takes[0].cuts.sort { $0.f < $1.f }; secs[i].takes[0].flashes.sort { $0.f < $1.f } }
+        if replace { edit.versions[name] = secs; return "\(name) was read again from the file." }
         checkpoint()
         var orig = name
         var k = 2
