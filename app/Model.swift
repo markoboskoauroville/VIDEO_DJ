@@ -705,7 +705,10 @@ final class Doc {
         for o in (j["base"] as? [[String: Any]]) ?? [] {
             guard let (t, _) = span(o), let id = o["angle"] as? String, angleIndex(id) >= 0 else { continue }
             let f = min(frames - 1, max(0, fps.frame(t + 0.5 / fps.value)))
-            let fade = Int(((Project.num(o["fade"]) ?? 0) * fps.value).rounded())
+            // a dissolve starts at the piece's own start; its length in seconds (fade, dissolve, ...) or in frames (..._frames)
+            var fade = 0
+            for k in ["fade", "dissolve", "join_seconds", "dissolve_seconds"] { if fade == 0, let v = Project.num(o[k]), v > 0 { fade = Int((v * fps.value).rounded()) } }
+            for k in ["fade_frames", "join_frames", "dissolve_frames"] { if fade == 0, let v = Project.num(o[k]), v > 0 { fade = Int(v.rounded()) } }
             secs[si(f)].takes[0].cuts.append(Cut(f: f, angle: id, raw: f, fade: max(0, fade))); n += 1
         }
         for o in (j["overlay"] as? [[String: Any]]) ?? [] {

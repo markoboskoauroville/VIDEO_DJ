@@ -52,21 +52,42 @@ def probe_frames(ff, path):
     try: return int(r.stdout.strip().split(",")[0])
     except ValueError: return -1
 
+def fade_seconds(it):
+    """how long a base piece dissolves in, in seconds (0 = a cut). The dissolve starts at the piece's own start."""
+    for k in ("fade", "dissolve", "join_seconds", "dissolve_seconds"):
+        v = it.get(k)
+        if isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0: return float(v)
+    for k in ("fade_frames", "join_frames", "dissolve_frames"):
+        v = it.get(k)
+        if isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0: return -float(v)          # negative = frames, the caller knows the rate
+    return 0.0
+
 def frame_map(J, g, fps, N, lead_f, src_frames):
     """film frame -> source frame of this angle (-1 = no picture)"""
     sy = g.get("sync") or {}
     off, speed = float(sy.get("offset") or 0), 1 + float(sy.get("drift_ppm") or 0) / 1e6
+    # picture_correction_frames: whole frames the picture lies LATER than the offset says (the visible hits ask for it).
+    # It belongs to the offset and to the phrases; edit pieces carry it in their source_frame already.
+    corr = int(sy.get("picture_correction_frames") or 0)
     m = [0] * N
     for F in range(N):
-        m[F] = int(round((off + speed * ((F - lead_f) / fps)) * fps))
+        m[F] = int(round((off + speed * ((F - lead_f) / fps)) * fps)) - corr
     def lay(song_a, song_b, src0=None, offset=None):
         a = max(0, int(round(song_a * fps)) + lead_f); b = min(N, int(round(song_b * fps)) + lead_f)
         for F in range(a, b):
-            m[F] = (src0 + (F - a)) if src0 is not None else int(round((offset + speed * ((F - lead_f) / fps)) * fps))
+            m[F] = (src0 + (F - a)) if src0 is not None else int(round((offset + speed * ((F - lead_f) / fps)) * fps)) - corr
     for ph in (sy.get("pieces") or []) + (g.get("phrases") or []):
         if ph.get("offset") is not None and ph.get("song") and abs(float(ph["offset"]) - off) > 1e-9: lay(ph["song"][0], ph["song"][1], offset=float(ph["offset"]))
     e = J.get("edit") or {}
-    for it in (e.get("base") or []) + (e.get("overlay") or []):
+    base = e.get("base") or []
+    for i, it in enumerate(base):
+        if it.get("angle") == g["id"] and it.get("source_frame") is not None and it.get("song"):
+            # while the next piece dissolves in, this one is still seen: its own frames run on under the dissolve
+            tail = 0.0
+            if i + 1 < len(base) and base[i + 1].get("angle") != g["id"]:
+                tail = fade_seconds(base[i + 1]); tail = -tail / fps if tail < 0 else tail
+            lay(it["song"][0], it["song"][1] + tail, src0=int(it["source_frame"]))
+    for it in e.get("overlay") or []:
         if it.get("angle") == g["id"] and it.get("source_frame") is not None and it.get("song"): lay(it["song"][0], it["song"][1], src0=int(it["source_frame"]))
     return [x if 0 <= x < src_frames else -1 for x in m]
 
