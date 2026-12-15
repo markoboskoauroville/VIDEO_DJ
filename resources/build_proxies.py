@@ -165,7 +165,7 @@ def main():
         mbit = int(24 * (W * H) / (1920 * 1080))
         menc = ["-c:v", "hevc_videotoolbox", "-tag:v", "hvc1"] if hevc else ["-c:v", "h264_videotoolbox"]
         tmp = mosaic + ".part.mp4"
-        cmd += ["-filter_complex", fc, "-map", "[v]", "-r", "%d/%d" % (fps_n, fps_d), "-fps_mode", "passthrough", "-frames:v", str(N)] + menc + ["-g", "1", "-b:v", "%dM" % mbit, "-pix_fmt", "yuv420p",
+        cmd += ["-filter_complex", fc, "-map", "[v]", "-r", "%d/%d" % (fps_n, fps_d), "-frames:v", str(N)] + menc + ["-g", "1", "-b:v", "%dM" % mbit, "-pix_fmt", "yuv420p",
                 "-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709", "-movflags", "+faststart", tmp]
         run(cmd, N, n / (n + 1), 1.0, "all angles into one picture")
         got = probe_frames(ff, tmp)

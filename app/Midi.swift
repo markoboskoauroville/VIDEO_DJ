@@ -39,6 +39,10 @@ final class Midi {
     private static var tb: mach_timebase_info_data_t = { var t = mach_timebase_info_data_t(); mach_timebase_info(&t); return t }()
 
     var connected: Bool { !devices.isEmpty }
+    /// a performance played by the computer: the real controller's own faders are not read, and every press that comes
+    /// through the test port lights the same button on the real controller while it is held
+    var ignoreDevice = false, echo = false
+    private static let testTag = UnsafeMutableRawPointer(bitPattern: 1)
 
     static func wanted(_ name: String) -> Bool {
         name.localizedCaseInsensitiveContains("DJControl") || name.localizedCaseInsensitiveContains("Hercules") || name == testPortName
@@ -46,7 +50,7 @@ final class Midi {
 
     func start() {
         MIDIClientCreateWithBlock("Video DJ" as CFString, &client) { [weak self] _ in DispatchQueue.main.async { self?.connectAll() } }
-        MIDIInputPortCreateWithBlock(client, "in" as CFString, &inPort) { [weak self] list, _ in self?.read(list) }
+        MIDIInputPortCreateWithBlock(client, "in" as CFString, &inPort) { [weak self] list, ref in self?.read(list, fromTest: ref != nil) }
         MIDIOutputPortCreate(client, "out" as CFString, &outPort)
         connectAll()
     }
@@ -55,7 +59,7 @@ final class Midi {
         var names: [String] = []
         for i in 0..<MIDIGetNumberOfSources() {
             let s = MIDIGetSource(i), n = Midi.name(s)
-            if Midi.wanted(n) { MIDIPortConnectSource(inPort, s, nil); names.append(n) }
+            if Midi.wanted(n) { MIDIPortConnectSource(inPort, s, n == Midi.testPortName ? Midi.testTag : nil); names.append(n) }
         }
         let was = devices
         devices = names
@@ -71,7 +75,8 @@ final class Midi {
         return (cf?.takeRetainedValue() as String?) ?? "MIDI"
     }
 
-    private func read(_ list: UnsafePointer<MIDIPacketList>) {
+    private func read(_ list: UnsafePointer<MIDIPacketList>, fromTest: Bool) {
+        if ignoreDevice && !fromTest { return }
         var p = list.pointee.packet
         for _ in 0..<list.pointee.numPackets {
             let n = Int(p.length)
@@ -82,7 +87,7 @@ final class Midi {
             while i + 3 <= bytes.count {
                 if bytes[i] & 0x80 == 0 { i += 1; continue }
                 let st = Int(bytes[i]), d1 = Int(bytes[i + 1]), d2 = Int(bytes[i + 2])
-                DispatchQueue.main.async { self.handle(st, d1, d2, host: host) }
+                DispatchQueue.main.async { self.handle(st, d1, d2, host: host); if fromTest && self.echo { self.echoPress(st, d1, d2) } }
                 i += 3
             }
             p = MIDIPacketNext(&p).pointee
@@ -176,10 +181,21 @@ final class Midi {
             if Midi.wanted(Midi.name(d)) { MIDISend(outPort, d, &pl) }
         }
     }
+    /// A button pressed by the performance lights on the real controller while it is held; afterwards its state light is sent again.
+    private func echoPress(_ st: Int, _ d1: Int, _ d2: Int) {
+        let type = st & 0xF0, ch = st & 0x0F
+        guard type == 0x90 || type == 0x80, ch != 6, ch != 7 else { return }
+        let down = type == 0x90 && d2 > 0
+        send([UInt8(0x90 | ch), UInt8(d1), down ? 0x7F : 0x00])
+        if !down { let keep = lit; lit = [:]; for (c, on) in keep where on { setLight(c, true) } }
+    }
+    /// every mode of the pads gets the light, so it shows whatever mode the controller itself is in
+    var allPadModes = false
     func setPad(_ index: Int, _ on: Bool) {
         guard index >= 0, index < 16, padLit[index] != on else { return }
         padLit[index] = on
         let deck = index / 8
+        if allPadModes { for b in stride(from: 0, to: 0x80, by: 0x10) { send([UInt8(0x96 + deck), UInt8(b) + UInt8(index % 8), on ? 0x7F : 0x00]) }; return }
         send([UInt8(0x96 + deck), padBase[deck] + UInt8(index % 8), on ? 0x7F : 0x00])
     }
     func setLight(_ c: Ctl, _ on: Bool) {

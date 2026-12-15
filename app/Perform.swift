@@ -1,0 +1,388 @@
+// Perform.swift: an edit played as a performance by the computer, and the film of it.
+// The Performer turns a finished edit into presses and sends them through a MIDI port (never named like the controller)
+// into exactly the door the real controller uses: nothing writes the edit directly. What comes out is compared with the plan.
+// The FilmRecorder draws the app's own views, the angles and the controller with its fingers into 1920x1080 frames while it happens.
+import AppKit
+import AVFoundation
+import CoreMIDI
+import VideoToolbox
+import QuartzCore
+
+final class Performer {
+    unowned let app: AppDelegate
+    var session: Session { app.session }
+    struct Ev { var t: Double; var bytes: [UInt8]; var pad: Int; var ctl: Ctl?; var hand: Int; var down: Bool }
+    private var events: [Ev] = []                  // by film second
+    private var sent = 0
+    private var client = MIDIClientRef(), src = MIDIEndpointRef()
+    private var timer: DispatchSourceTimer?
+    private let q = DispatchQueue(label: "videodj.performer", qos: .userInteractive)
+    private var planCuts: [[Int]] = [], planFlashes: [[Int]] = []
+    private var stopAt: Double? = nil
+    private var stopSent = false
+    private var started = false, finished = false
+    private var manual: [Int: ControllerView.Finger] = [:]
+    private var marks: [[String: Any]] = []
+    private var source = "", made = ""
+    private var late: [Double] = []
+    private var poll: Timer?
+    var recorder: FilmRecorder?
+    var reportURL: URL?
+    var onDone: (([String: Any]) -> Void)?
+    static let hold = 0.16                         // how long a finger stays down, seconds
+
+    init(app a: AppDelegate) { app = a }
+
+    private func makePort() {
+        if src != 0 { return }
+        MIDIClientCreateWithBlock("Video DJ performer" as CFString, &client) { _ in }
+        MIDISourceCreate(client, Midi.testPortName as CFString, &src)
+    }
+    private func send(_ b: [UInt8]) {
+        var pl = MIDIPacketList()
+        let p = MIDIPacketListInit(&pl)
+        _ = MIDIPacketListAdd(&pl, 1024, p, mach_absolute_time(), b.count, b)
+        MIDIReceived(src, &pl)
+    }
+    private static func merged(_ segs: [Seg]) -> [[Int]] {
+        var out: [[Int]] = []
+        for g in segs where out.last?[1] != g.a { out.append([g.f, g.a]) }
+        return out
+    }
+
+    /// Reads the plan from a version of the edit and makes a new, empty version to play into.
+    func prepare(from version: String, seconds: Double?) -> String? {
+        let doc = session.doc
+        guard session.engine.loaded else { return "the project is not loaded" }
+        guard doc.edit.versions[version] != nil else { return "there is no version named \(version)" }
+        doc.switchVersion(version)
+        let fps = doc.fps.value
+        let limit = seconds.map { Int($0 * fps) } ?? doc.frames
+        planCuts = Performer.merged(doc.segs).filter { $0[0] < limit }
+        var fl: [(contact: Int, f: Int, end: Int, a: Int)] = []
+        for s in doc.sections where s.chosen >= 0 && s.chosen < s.takes.count {
+            for x in s.takes[s.chosen].flashes where x.contact < limit - 4 { fl.append((x.contact, x.f, x.f + x.len, doc.angleIndex(x.angle))) }
+        }
+        fl.sort { $0.f < $1.f }
+        planFlashes = fl.map { [$0.f, $0.end, $0.a] }
+        events = []
+        for c in planCuts.dropFirst() {
+            let p = doc.pad(ofAngle: c[1]); if p < 0 || p > 7 { return "angle \(c[1]) has no left pad" }
+            let t = (Double(c[0]) + 0.5) / fps
+            events.append(Ev(t: t, bytes: [0x96, UInt8(p), 0x7F], pad: p, ctl: nil, hand: 0, down: true))
+            events.append(Ev(t: t + Performer.hold, bytes: [0x96, UInt8(p), 0x00], pad: p, ctl: nil, hand: 0, down: false))
+        }
+        for x in fl {
+            let p = doc.pad(ofAngle: x.a); if p < 0 || p > 7 { return "the flash angle has no pad" }
+            let t = (Double(x.contact) + 0.5) / fps
+            events.append(Ev(t: t, bytes: [0x97, UInt8(p), 0x7F], pad: 8 + p, ctl: nil, hand: 1, down: true))
+            events.append(Ev(t: t + Performer.hold, bytes: [0x97, UInt8(p), 0x00], pad: 8 + p, ctl: nil, hand: 1, down: false))
+        }
+        events.sort { $0.t < $1.t }
+        stopAt = seconds
+        source = version
+        made = doc.newEmptyVersion("Performance")
+        return nil
+    }
+
+    private func after(_ s: Double, _ f: @escaping () -> Void) { DispatchQueue.main.asyncAfter(deadline: .now() + s, execute: f) }
+    private func mark(_ what: String) {
+        marks.append(["what": what, "host": CACurrentMediaTime(), "film_frame": recorder?.lastK ?? -1])
+    }
+    /// every pad lit three times: the mark that lines the camera up with the screen
+    private func pattern(_ name: String, _ n: Int = 3, then: @escaping () -> Void) {
+        if n == 0 { then(); return }
+        session.syncFlash = true; session.notify(); mark("\(name) light \(4 - n) on")
+        after(0.24) { self.session.syncFlash = false; self.session.notify(); self.after(0.24) { self.pattern(name, n - 1, then: then) } }
+    }
+    private func tap(_ b: [UInt8], pad: Int = -1, ctl: Ctl? = nil, hand: Int, then: @escaping () -> Void) {
+        manual[hand] = ControllerView.Finger(hand: hand, toPad: pad, toCtl: ctl, k: 1, down: false)
+        after(0.35) {
+            self.manual[hand]?.down = true
+            self.send([b[0], b[1], 0x7F])
+            self.after(Performer.hold) { self.send([b[0], b[1], 0x00]); self.manual[hand]?.down = false; self.after(0.3) { then() } }
+        }
+    }
+
+    func run() {
+        let s = session
+        makePort()
+        s.midi.ignoreDevice = true; s.midi.echo = true; s.midi.allPadModes = true
+        s.stop(); s.selected = -1; s.next = -1
+        s.setTempo(1); s.flashBefore = 3; s.flashAfter = 3; s.snap = .off; s.latencyMs = 0; s.padMode = .cut; s.overdub = true
+        s.engine.seek(frame: 0)
+        app.root.controller.fingers = { [weak self] in self?.fingers() ?? [] }
+        recorder?.ctl.fingers = app.root.controller.fingers
+        after(1.2) {
+            self.pattern("start") {
+                self.after(0.8) {
+                    // the whole song in one go: SONG, the first angle, PLAY
+                    self.tap([0x92, 0x11], ctl: .mode3R, hand: 1) {
+                        let first = self.planCuts.first?[1] ?? 0
+                        let p = max(0, s.doc.pad(ofAngle: first))
+                        self.tap([0x96, UInt8(p)], pad: p, hand: 0) {
+                            self.tap([0x92, 0x07], ctl: .playR, hand: 1) {
+                                self.manual = [:]
+                                self.mark("play")
+                                self.started = true
+                                self.startPump()
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        poll = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] _ in self?.watch() }
+    }
+
+    private func startPump() {
+        let t = DispatchSource.makeTimerSource(queue: q)
+        t.schedule(deadline: .now(), repeating: .milliseconds(1), leeway: .microseconds(200))
+        t.setEventHandler { [weak self] in self?.pump() }
+        timer = t; t.resume()
+    }
+    /// On its own thread, every millisecond: what is due by the clock of the picture goes out.
+    private func pump() {
+        let e = session.engine
+        guard e.playing else { return }
+        let st = e.songTime(atHost: CACurrentMediaTime())
+        while sent < events.count, events[sent].t <= st {
+            send(events[sent].bytes)
+            if events[sent].down { late.append(st - events[sent].t) }
+            sent += 1
+        }
+        if let end = stopAt, st >= end, !stopSent { stopSent = true; send([0x92, 0x07, 0x7F]); send([0x92, 0x07, 0x00]) }
+    }
+    private func watch() {
+        guard started, !finished, !session.playing, session.phase == .idle else { return }
+        finished = true
+        timer?.cancel(); timer = nil; poll?.invalidate()
+        mark("stop")
+        after(1.0) { self.pattern("end") { self.after(1.0) { self.finish() } } }
+    }
+
+    /// where the two drawn hands are now
+    func fingers() -> [ControllerView.Finger] {
+        if !started || finished { return [0, 1].map { manual[$0] ?? ControllerView.Finger(hand: $0) } }
+        let st = session.engine.songTime(atHost: CACurrentMediaTime())
+        var out: [ControllerView.Finger] = []
+        for hand in 0..<2 {
+            var prev: Ev? = nil, nxt: Ev? = nil
+            // the events are in order of time: the last press before now and the first after it
+            var lo = 0, hi = events.count
+            while lo < hi { let m = (lo + hi) / 2; if events[m].t <= st { lo = m + 1 } else { hi = m } }
+            var i = lo - 1
+            while i >= 0 { if events[i].hand == hand, events[i].down { prev = events[i]; break }; i -= 1 }
+            i = lo
+            while i < events.count { if events[i].hand == hand, events[i].down { nxt = events[i]; break }; i += 1 }
+            var f = ControllerView.Finger(hand: hand)
+            if let p = prev { f.fromPad = p.pad; f.fromCtl = p.ctl; f.toPad = p.pad; f.toCtl = p.ctl; f.down = st - p.t < Performer.hold }
+            if let n = nxt, n.t - st < 0.32 { f.toPad = n.pad; f.toCtl = n.ctl; f.k = CGFloat(1 - (n.t - st) / 0.32) }
+            else if prev == nil { f.k = 0 }
+            out.append(f)
+        }
+        return out
+    }
+
+    private func finish() {
+        let doc = session.doc
+        let gotCuts = Performer.merged(doc.segs)
+        var gotFl: [[Int]] = doc.flashes.map { [$0.f, $0.end, $0.a] }
+        if let lim = stopAt { let n = Int(lim * doc.fps.value); gotFl = gotFl.filter { $0[0] < n } }
+        var diffs: [String] = []
+        for i in 0..<max(planCuts.count, gotCuts.count) {
+            let a = i < planCuts.count ? planCuts[i] : nil, b = i < gotCuts.count ? gotCuts[i] : nil
+            if a != b { diffs.append("cut \(i + 1): planned \(a.map { "frame \($0[0]) angle \($0[1])" } ?? "none"), played \(b.map { "frame \($0[0]) angle \($0[1])" } ?? "none")") }
+        }
+        for i in 0..<max(planFlashes.count, gotFl.count) {
+            let a = i < planFlashes.count ? planFlashes[i] : nil, b = i < gotFl.count ? gotFl[i] : nil
+            if a != b { diffs.append("flash \(i + 1): planned \(a.map { "frames \($0[0])-\($0[1]) angle \($0[2])" } ?? "none"), played \(b.map { "frames \($0[0])-\($0[1]) angle \($0[2])" } ?? "none")") }
+        }
+        let worst = late.max() ?? 0
+        var rep: [String: Any] = ["source": source, "played_into": made, "planned_cuts": planCuts.count, "played_cuts": gotCuts.count,
+                                  "planned_flashes": planFlashes.count, "played_flashes": gotFl.count, "differences": diffs.count,
+                                  "first_differences": Array(diffs.prefix(40)), "clean": diffs.isEmpty, "presses": late.count,
+                                  "latest_press_ms": (worst * 1000).rounded(), "marks": marks, "fps": doc.fps.value,
+                                  "lead_frames": Int((doc.project.leadIn * doc.fps.value).rounded()), "song": doc.project.songPath]
+        let done: () -> Void = {
+            if let u = self.reportURL, let d = try? JSONSerialization.data(withJSONObject: rep, options: [.prettyPrinted]) { try? d.write(to: u) }
+            self.session.midi.echo = false; self.session.midi.ignoreDevice = false
+            self.app.root.controller.fingers = nil
+            self.session.say(diffs.isEmpty ? "The performance is the planned edit, frame for frame" : "The performance differs from the plan in \(diffs.count) places")
+            self.onDone?(rep)
+        }
+        if let r = recorder {
+            r.stop { info in for (k, v) in info { rep[k] = v }; done() }
+        } else { done() }
+    }
+}
+
+final class FilmRecorder {
+    let session: Session
+    let window: NSWindow
+    let ctlWindow: NSWindow
+    let root: RootView
+    let ctl = ControllerView(frame: NSRect(x: 0, y: 0, width: 738, height: 400))
+    private var writer: AVAssetWriter?
+    private var input: AVAssetWriterInput?
+    private var adaptor: AVAssetWriterInputPixelBufferAdaptor?
+    private var timer: Timer?
+    private var t0 = 0.0
+    private(set) var lastK = -1
+    private var written = 0, slow = 0
+    private var frameLog: [[Int]] = []
+    private var worstMs = 0.0
+    var caption = ""
+    var captionUntil = 0.0
+    static let W: CGFloat = 1920, H: CGFloat = 1080, appH: CGFloat = 640
+    static let cam = CGRect(x: 157, y: 672, width: 711, height: 400)        // top-left coordinates, the hole for the filmed console
+    static let ctlRect = CGRect(x: 1025, y: 672, width: 738, height: 400)
+
+    init(session s: Session) {
+        session = s
+        window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: FilmRecorder.W, height: FilmRecorder.appH), styleMask: [.borderless], backing: .buffered, defer: true)
+        window.titleVisibility = .hidden
+        window.appearance = NSAppearance(named: .darkAqua)
+        root = RootView(session: s)
+        root.passive = true; root.wide = true
+        root.frame = NSRect(x: 0, y: 0, width: FilmRecorder.W, height: FilmRecorder.appH)
+        window.contentView = root
+        ctlWindow = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 738, height: 400), styleMask: [.borderless], backing: .buffered, defer: true)
+        ctlWindow.titleVisibility = .hidden
+        ctlWindow.appearance = NSAppearance(named: .darkAqua)
+        ctl.session = s; ctl.labels = false
+        ctlWindow.contentView = ctl
+        root.projectChanged()
+        root.layoutSubtreeIfNeeded()
+    }
+
+    func start(to url: URL) throws {
+        try? FileManager.default.removeItem(at: url)
+        let w = try AVAssetWriter(outputURL: url, fileType: .mp4)
+        let settings: [String: Any] = [AVVideoCodecKey: AVVideoCodecType.h264, AVVideoWidthKey: Int(FilmRecorder.W), AVVideoHeightKey: Int(FilmRecorder.H),
+                                       AVVideoCompressionPropertiesKey: [AVVideoAverageBitRateKey: 18_000_000, AVVideoExpectedSourceFrameRateKey: 25, AVVideoMaxKeyFrameIntervalKey: 25],
+                                       AVVideoColorPropertiesKey: [AVVideoColorPrimariesKey: AVVideoColorPrimaries_ITU_R_709_2, AVVideoTransferFunctionKey: AVVideoTransferFunction_ITU_R_709_2, AVVideoYCbCrMatrixKey: AVVideoYCbCrMatrix_ITU_R_709_2]]
+        let i = AVAssetWriterInput(mediaType: .video, outputSettings: settings)
+        i.expectsMediaDataInRealTime = true
+        let a = AVAssetWriterInputPixelBufferAdaptor(assetWriterInput: i, sourcePixelBufferAttributes: [
+            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA, kCVPixelBufferWidthKey as String: Int(FilmRecorder.W), kCVPixelBufferHeightKey as String: Int(FilmRecorder.H)])
+        w.add(i)
+        guard w.startWriting() else { throw Err("the film cannot be written: \(w.error?.localizedDescription ?? "")") }
+        w.startSession(atSourceTime: .zero)
+        writer = w; input = i; adaptor = a
+        t0 = CACurrentMediaTime(); lastK = -1; written = 0
+        let t = Timer(timeInterval: 0.005, repeats: true) { [weak self] _ in self?.step() }
+        RunLoop.main.add(t, forMode: .common)
+        timer = t
+    }
+
+    func stop(_ done: @escaping ([String: Any]) -> Void) {
+        timer?.invalidate(); timer = nil
+        guard let w = writer, let i = input else { done([:]); return }
+        i.markAsFinished()
+        let info: [String: Any] = ["film_frames": written, "film_span_frames": lastK + 1, "frames_missed": max(0, lastK + 1 - written), "slowest_frame_ms": worstMs.rounded(),
+                                   "film_t0_host": t0, "frame_log": frameLog, "film": w.outputURL.path,
+                                   "camera_hole": [FilmRecorder.cam.minX, FilmRecorder.cam.minY, FilmRecorder.cam.width, FilmRecorder.cam.height]]
+        w.finishWriting { DispatchQueue.main.async { done(info) } }
+        writer = nil; input = nil; adaptor = nil
+    }
+
+    private func step() {
+        guard let i = input, let a = adaptor, let pool = a.pixelBufferPool else { return }
+        let now = CACurrentMediaTime()
+        let k = Int((now - t0) * 25)
+        guard k > lastK, i.isReadyForMoreMediaData else { return }
+        var pbo: CVPixelBuffer?
+        CVPixelBufferPoolCreatePixelBuffer(nil, pool, &pbo)
+        guard let pb = pbo else { return }
+        CVPixelBufferLockBaseAddress(pb, [])
+        if let ctx = CGContext(data: CVPixelBufferGetBaseAddress(pb), width: Int(FilmRecorder.W), height: Int(FilmRecorder.H), bitsPerComponent: 8, bytesPerRow: CVPixelBufferGetBytesPerRow(pb),
+                               space: CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue) {
+            render(ctx, now: now)
+        }
+        CVPixelBufferUnlockBaseAddress(pb, [])
+        a.append(pb, withPresentationTime: CMTime(value: CMTimeValue(k), timescale: 25))
+        lastK = k; written += 1
+        // every half second: which film frame of the song was on at this frame of the recording
+        if k % 12 == 0 || session.engine.shownFrame < 3 { frameLog.append([k, session.engine.shownFrame, session.engine.playing ? 1 : 0]) }
+        let ms = (CACurrentMediaTime() - now) * 1000
+        if ms > worstMs { worstMs = ms }
+    }
+
+    /// a rectangle given from the top left, as the views count, in the film's own bottom-left count
+    private func cg(_ r: CGRect, top: CGFloat = 0) -> CGRect { CGRect(x: r.minX, y: FilmRecorder.H - top - r.maxY, width: r.width, height: r.height) }
+
+    private func drawView(_ v: NSView, in r: CGRect, _ ctx: CGContext) {
+        ctx.saveGState()
+        ctx.translateBy(x: r.minX, y: r.minY)
+        let g = NSGraphicsContext(cgContext: ctx, flipped: false)
+        v.displayIgnoringOpacity(v.bounds, in: g)
+        ctx.restoreGState()
+    }
+
+    private func render(_ ctx: CGContext, now: Double) {
+        let s = session
+        let full = CGRect(x: 0, y: 0, width: FilmRecorder.W, height: FilmRecorder.H)
+        ctx.setFillColor(Theme.bg.cgColor); ctx.fill(full)
+        root.advance()
+        if root.needsLayout { root.layoutSubtreeIfNeeded() }
+        // the app, as it is
+        ctx.setFillColor(Theme.panel.cgColor)
+        ctx.addPath(CGPath(roundedRect: cg(root.panel.frame), cornerWidth: 6, cornerHeight: 6, transform: nil)); ctx.fillPath()
+        drawView(root, in: cg(root.bounds), ctx)
+        // the pictures: the same crops of the same decoded frame the window shows
+        if let pb = s.engine.buffer {
+            var imgo: CGImage?
+            VTCreateCGImageFromCVPixelBuffer(pb, options: nil, imageOut: &imgo)
+            if let img = imgo {
+                let m = s.engine.mosaic
+                let iw = CGFloat(img.width), ih = CGFloat(img.height)
+                func tile(_ i: Int) -> CGImage? { let r = m.rect(i); return img.cropping(to: CGRect(x: r.minX * iw, y: r.minY * ih, width: r.width * iw, height: r.height * ih)) }
+                func put(_ i: Int, _ r: CGRect, alpha: CGFloat = 1, radius: CGFloat = 5) {
+                    guard i >= 0, let t = tile(i) else { return }
+                    ctx.saveGState()
+                    ctx.addPath(CGPath(roundedRect: r, cornerWidth: radius, cornerHeight: radius, transform: nil)); ctx.clip()
+                    ctx.setAlpha(alpha); ctx.interpolationQuality = .medium
+                    ctx.draw(t, in: r)
+                    ctx.restoreGState()
+                }
+                let p = s.currentPicture()
+                let pr = cg(root.programme.frame)
+                ctx.setFillColor(NSColor.black.cgColor); ctx.fill(pr)
+                put(p.a, pr, radius: 6)
+                if p.b >= 0, p.mix > 0 { put(p.b, pr, alpha: CGFloat(p.mix), radius: 6) }
+                if p.flash >= 0, p.flashOpacity > 0 { put(p.flash, pr, alpha: CGFloat(p.flashOpacity), radius: 6) }
+                let pads = s.doc.padAngles
+                let mo = root.multiview.frame.origin
+                for i in 0..<min(pads.count, root.multiview.tiles.count) {
+                    let tr = root.multiview.tileRect(i)
+                    put(pads[i], cg(tr.offsetBy(dx: mo.x, dy: mo.y)))
+                }
+            }
+        }
+        drawView(root.programme.over, in: cg(root.programme.frame), ctx)
+        drawView(root.multiview.over, in: cg(root.multiview.frame), ctx)
+        let hr = root.timeline.headRect.offsetBy(dx: root.timeline.frame.minX, dy: root.timeline.frame.minY)
+        ctx.setFillColor(Theme.text.cgColor); ctx.fill(cg(hr))
+        // below: the hole for the filmed console, and the drawn controller with what the hands do
+        let top = FilmRecorder.appH
+        ctx.setFillColor(NSColor.black.cgColor); ctx.fill(CGRect(x: 0, y: FilmRecorder.H - top - 1, width: FilmRecorder.W, height: 1))
+        let camR = cg(FilmRecorder.cam), ctlR = cg(FilmRecorder.ctlRect)
+        ctx.setFillColor(Theme.panel.cgColor)
+        ctx.addPath(CGPath(roundedRect: camR, cornerWidth: 8, cornerHeight: 8, transform: nil)); ctx.fillPath()
+        ctx.addPath(CGPath(roundedRect: ctlR, cornerWidth: 8, cornerHeight: 8, transform: nil)); ctx.fillPath()
+        drawView(ctl, in: ctlR, ctx)
+        let g = NSGraphicsContext(cgContext: ctx, flipped: false)
+        NSGraphicsContext.saveGraphicsState(); NSGraphicsContext.current = g
+        func text(_ t: String, _ x: CGFloat, _ font: NSFont, _ c: NSColor) {
+            let a = NSAttributedString(string: t, attributes: [.font: font, .foregroundColor: c])
+            a.draw(at: NSPoint(x: x - a.size().width / 2, y: FilmRecorder.H - top - 25))
+        }
+        if !caption.isEmpty, now < captionUntil { text(caption, FilmRecorder.W / 2, Theme.font(15, .medium), Theme.accent2) }
+        else {
+            text("The console, filmed", FilmRecorder.cam.midX, Theme.font(13, .medium), Theme.muted)
+            text("What the hands do", FilmRecorder.ctlRect.midX, Theme.font(13, .medium), Theme.muted)
+        }
+        NSGraphicsContext.restoreGraphicsState()
+    }
+}

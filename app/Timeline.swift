@@ -69,6 +69,7 @@ final class TimelineView: NSView {
         return out.map { min(1, $0 / top) }
     }
 
+    var headRect: CGRect { head.frame }
     func setPlayhead(frame f: Int) {
         let px = x(f)
         let r = CGRect(x: (px - 1).rounded(), y: 4, width: 2, height: bounds.height - 8)

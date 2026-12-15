@@ -439,7 +439,8 @@ final class Doc {
         guard var t = candidate, candidateSection >= 0, a >= 0, a < project.angles.count else { return false }
         checkpoint()
         var contact = f
-        if let g = nearest(project.strokes.map { $0.t }, fps.time(f)), abs(g - fps.time(f)) <= 0.35 { contact = fps.frame(g + 0.5 / fps.value) }
+        // the contact frame is the frame the stroke falls into (the same count as the sync's contact_song_frame)
+        if let g = nearest(project.strokes.map { $0.t }, fps.time(f) + 0.5 / fps.value), abs(g - fps.time(f)) <= 0.35 { contact = fps.frame(g) }
         let fl = makeFlash(angle: a, contact: contact, before: before, after: max(after, hold), opacity: opacity)
         t.flashes.removeAll { $0.f < fl.f + fl.len && fl.f < $0.f + $0.len }
         t.flashes.append(fl); t.flashes.sort { $0.f < $1.f }
@@ -651,6 +652,15 @@ final class Doc {
         edit.current = "Edit \(n)"
         changed()
         return edit.current
+    }
+    func newEmptyVersion(_ base: String) -> String {
+        checkpoint()
+        var name = base, k = 2
+        while edit.versions[name] != nil { name = "\(base) \(k)"; k += 1 }
+        edit.versions[name] = Doc.sections(from: project)
+        edit.current = name
+        changed()
+        return name
     }
     func deleteVersion(_ v: String) {
         guard edit.versions.count > 1, edit.versions[v] != nil, !(edit.locked ?? []).contains(v) else { return }

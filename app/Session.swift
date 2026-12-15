@@ -54,6 +54,7 @@ final class Session {
     private var xfCurve: [(Int, Double)] = []
     private var xfHome = 0.0
     var liveMix: (to: Int, mix: Double)? = nil
+    var syncFlash = false               // every pad lit: the mark that lines a camera up with the screen
 
     var playing: Bool { engine.playing || phase == .countIn }
     var frame: Int { engine.shownFrame }
@@ -387,8 +388,8 @@ final class Session {
             case .volumeL:
                 crossfader(v, host: CACurrentMediaTime()); touch(c, "Dissolve", pct(v))
             case .master: engine.volume = Float(v); touch(c, "Volume", pct(v))
-            case .filterL: flashAfter = max(1, Int((v * 12).rounded())); flashBefore = min(flashBefore, 12); touch(c, "Flash length", "\(flashBefore) + \(flashAfter) frames")
-            case .filterR: fadeFrames = max(1, Int((v * 100).rounded())); touch(c, "Fade length", "\(fadeFrames) frames")
+            case .filterL: flashAfter = max(1, Int((v * 6).rounded())); touch(c, "Flash length", "\(flashBefore) + \(flashAfter) frames")
+            case .filterR: fadeFrames = max(1, Int((v * 50).rounded())); touch(c, "Fade length", "\(fadeFrames) frames")
             case .volumeR: touch(c, "To black", "coming")
             case .tempoR: touch(c, "Zoom of the timeline", "coming")
             case .highR: touch(c, "Framing: zoom", "coming")
@@ -492,7 +493,7 @@ final class Session {
                 let k = i - 8
                 if k < pads.count { on = pads[k] == p.flash }
             }
-            if padsDown.contains(i) { on = true }
+            if padsDown.contains(i) || syncFlash { on = true }
             midi.setPad(i, on)
         }
         _ = f

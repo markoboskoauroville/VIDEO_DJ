@@ -114,14 +114,16 @@ final class MultiviewView: NSView {
         needsLayout = true
     }
     static func columns(_ n: Int) -> Int { n <= 6 ? 2 : (n <= 9 ? 3 : 4) }
+    var forceCols = 0
+    func cols(_ n: Int) -> Int { forceCols > 0 ? forceCols : MultiviewView.columns(n) }
     func height(forWidth w: CGFloat, count n: Int) -> CGFloat {
-        let c = MultiviewView.columns(n), rows = Int(ceil(Double(max(1, n)) / Double(c)))
+        let c = cols(n), rows = Int(ceil(Double(max(1, n)) / Double(c)))
         let tw = (w - CGFloat(c - 1) * 8) / CGFloat(c)
         return CGFloat(rows) * (tw * 9 / 16) + CGFloat(rows - 1) * 8
     }
     func tileRect(_ i: Int) -> NSRect {
         let n = tiles.count
-        let c = MultiviewView.columns(n)
+        let c = cols(n)
         let tw = ((bounds.width - CGFloat(c - 1) * 8) / CGFloat(c)).rounded(.down), th = (tw * 9 / 16).rounded(.down)
         return NSRect(x: CGFloat(i % c) * (tw + 8), y: CGFloat(i / c) * (th + 8), width: tw, height: th)
     }
@@ -377,6 +379,9 @@ final class RootView: NSView {
     private var gearRect = NSRect.zero
     private var lastKey = ""
     private var lastCount: Int? = nil
+    var passive = false        // a second copy for the film: it only draws, the first one drives the engine
+    var wide = false           // programme, angles and takes side by side (the film's upper picture)
+    private var showCtl: Bool { wide ? false : session.showController }
     override var isFlipped: Bool { true }
     override var acceptsFirstResponder: Bool { true }
 
@@ -423,6 +428,18 @@ final class RootView: NSView {
         programme.frame = NSRect(x: stage.minX, y: stage.minY, width: pw, height: ph)
         let cx = stage.minX + pw + m, cw = stage.maxX - cx
         let n = multiview.tiles.count
+        if wide {
+            multiview.forceCols = 3
+            let rows = CGFloat(Int(ceil(Double(max(1, n)) / 3)))
+            let th = ((stage.height - 8 * (rows - 1)) / rows).rounded(.down), tw = (th * 16 / 9).rounded(.down)
+            let mw = min(cw * 0.78, 3 * tw + 16)
+            multiview.frame = NSRect(x: cx, y: stage.minY, width: mw, height: stage.height)
+            panel.frame = NSRect(x: cx + mw + m, y: stage.minY, width: max(0, cw - mw - m), height: stage.height)
+            takes.frame = NSRect(x: 0, y: 36, width: panel.bounds.width, height: max(0, panel.bounds.height - 36))
+            controller.isHidden = true; takes.isHidden = false
+            needsDisplay = true
+            return
+        }
         // the angles get what they need; with many angles and little room the tiles shrink so the panel below keeps its place
         var mvW = cw
         let panelMin: CGFloat = session.showController ? min(stage.height * 0.42, cw * 660 / 1218 + 64) : 150
@@ -432,7 +449,7 @@ final class RootView: NSView {
         panel.frame = NSRect(x: cx, y: stage.minY + mvH + m, width: cw, height: max(0, stage.maxY - (stage.minY + mvH + m)))
         let inner = NSRect(x: 0, y: 36, width: panel.bounds.width, height: max(0, panel.bounds.height - 36))
         controller.frame = inner.insetBy(dx: 10, dy: 4); takes.frame = inner
-        controller.isHidden = !session.showController; takes.isHidden = session.showController
+        controller.isHidden = !showCtl; takes.isHidden = showCtl
         needsDisplay = true
     }
 
@@ -458,7 +475,8 @@ final class RootView: NSView {
         tabRects = []
         var x = panel.frame.minX + 14
         for (i, t) in ["Controller", "Takes"].enumerated() {
-            let on = (i == 0) == s.showController
+            if wide && i == 0 { continue }
+            let on = (i == 0) == showCtl
             let w = t.width(Theme.font(13, .semibold))
             t.draw(x: x, baseline: panel.frame.minY + 23, Theme.font(13, .semibold), on ? Theme.text : Theme.dim)
             if on { fill(NSRect(x: x, y: panel.frame.minY + 30, width: w, height: 2), Theme.accent, radius: 1) }
@@ -485,7 +503,7 @@ final class RootView: NSView {
         programme.over.needsDisplay = true; multiview.over.needsDisplay = true
         controller.needsDisplay = true; takes.needsDisplay = true; transport.needsDisplay = true
         timeline.needsDisplay = true
-        if timeline.wantedHeight() != timeline.frame.height || controller.isHidden == s.showController { needsLayout = true }
+        if timeline.wantedHeight() != timeline.frame.height || controller.isHidden == showCtl { needsLayout = true }
         needsDisplay = true
     }
 
@@ -494,8 +512,8 @@ final class RootView: NSView {
     func advance() {
         let s = session
         let host = CACurrentMediaTime()
-        let fresh = s.engine.tick(host: host)
-        s.tick(host: host)
+        let fresh = passive ? false : s.engine.tick(host: host)
+        if !passive { s.tick(host: host) }
         let p = s.currentPicture()
         if let pb = s.engine.buffer {
             let surface: Any? = CVPixelBufferGetIOSurface(pb)?.takeUnretainedValue()

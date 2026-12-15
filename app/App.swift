@@ -5,7 +5,7 @@ import AppKit
 import AVFoundation
 import UniformTypeIdentifiers
 
-let VERSION = 1
+let VERSION = 2
 let APP_NAME = "Video DJ (Mantra)"
 
 @main
@@ -46,12 +46,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             if let i = args.firstIndex(of: "--test"), i + 1 < args.count { test = TestRun(app: self, script: URL(fileURLWithPath: args[i + 1])) }
             test?.start()
         } else {
-            window.makeKeyAndOrderFront(nil)
-            NSApp.activate(ignoringOtherApps: true)
+            func arg(_ k: String) -> String? { if let i = args.firstIndex(of: k), i + 1 < args.count { return args[i + 1] }; return nil }
+            let performing = arg("--perform")
+            if performing != nil { window.orderBack(nil) } else { window.makeKeyAndOrderFront(nil); NSApp.activate(ignoringOtherApps: true) }
             window.makeFirstResponder(root)
-            if let i = args.firstIndex(of: "--open"), i + 1 < args.count { open(URL(fileURLWithPath: args[i + 1])) }
+            if let f = arg("--open") { open(URL(fileURLWithPath: f)) }
             else if let last = UserDefaults.standard.string(forKey: "lastProject"), FileManager.default.fileExists(atPath: last) { open(URL(fileURLWithPath: last)) }
-            Updater.checkAtStart()
+            if let v = performing {
+                if args.contains("--silent") { session.engine.volume = 0 }
+                startPerformance(version: v, record: arg("--record"), seconds: arg("--seconds").flatMap { Double($0) }, quit: args.contains("--quit"))
+            } else { Updater.checkAtStart() }
         }
     }
 
@@ -100,6 +104,40 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     @objc func toggleController() { session.showController.toggle(); root.needsLayout = true; session.notify() }
     @objc func toggleLanes() { session.lanesOpen.toggle(); session.notify() }
     @objc func checkUpdates() { Updater.checkAtStart(delay: 0, manual: true) }
+
+    // MARK: an edit played as a performance (and filmed)
+
+    var performer: Performer?
+    var driveTimer: Timer?
+    var activity: NSObjectProtocol?
+    func startPerformance(version: String, record: String?, seconds: Double?, quit: Bool) {
+        activity = ProcessInfo.processInfo.beginActivity(options: [.userInitiated, .latencyCritical, .idleDisplaySleepDisabled], reason: "a performance is played")
+        // a window behind others gets no screen refresh calls: the same step from a clock
+        let t = Timer(timeInterval: 1.0 / 100, repeats: true) { [weak self] _ in self?.root.advance() }
+        RunLoop.main.add(t, forMode: .common); driveTimer = t
+        let p = Performer(app: self); performer = p
+        if let e = p.prepare(from: version, seconds: seconds) {
+            NSLog("[VideoDJ] performance: %@", e); session.say("The performance cannot start: \(e)")
+            if quit { NSApp.terminate(nil) }
+            return
+        }
+        if let r = record {
+            let fr = FilmRecorder(session: session)
+            do {
+                try fr.start(to: URL(fileURLWithPath: r))
+                fr.caption = "Played by the computer; the lights on the console are real, the fingers are drawn."
+                fr.captionUntil = CACurrentMediaTime() + 12
+                p.recorder = fr
+            } catch { NSLog("[VideoDJ] film: %@", "\(error)") }
+            p.reportURL = URL(fileURLWithPath: r + ".json")
+        } else { p.reportURL = session.doc.folder.appendingPathComponent("performance.json") }
+        p.onDone = { [weak self] _ in
+            self?.driveTimer?.invalidate(); self?.driveTimer = nil
+            if let a = self?.activity { ProcessInfo.processInfo.endActivity(a); self?.activity = nil }
+            if quit { NSApp.terminate(nil) }
+        }
+        p.run()
+    }
 
     // MARK: projects
 

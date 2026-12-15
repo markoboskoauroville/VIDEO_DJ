@@ -17,6 +17,9 @@ final class ControllerView: NSView {
     private var origin = NSPoint.zero
 
     struct Hit { var rect: NSRect; var ctl: Ctl?; var pad: Int }
+    /// drawn fingers, for a performance played by the computer: where each hand comes from, where it goes, how far it is
+    struct Finger { var hand: Int; var fromPad = -1; var fromCtl: Ctl? = nil; var toPad = -1; var toCtl: Ctl? = nil; var k: CGFloat = 1; var down = false }
+    var fingers: (() -> [Finger])?
     private var hits: [Hit] = []
 
     /// what every control is for, in plain words (the settings page shows these; "coming" = it reacts, its job arrives in a later version)
@@ -57,6 +60,7 @@ final class ControllerView: NSView {
         ctx.saveGState()
         ctx.translateBy(x: origin.x, y: origin.y); ctx.scaleBy(x: k, y: k)
         drawBody()
+        drawFingers(ctx)
         ctx.restoreGState()
         if !labels, let s = session {
             // one calm line: what the hand just did
@@ -135,6 +139,37 @@ final class ControllerView: NSView {
         fader(vertical: true, x: 492, y: 426, len: 146, ctl: .volumeL, printed: "VOLUME", labelBelow: false, labelDX: 58)
         fader(vertical: true, x: 725, y: 426, len: 146, ctl: .volumeR, printed: "VOLUME", labelBelow: false, labelDX: -58)
         fader(vertical: false, x: 540, y: 612, len: 136, ctl: .crossfader, printed: "CROSSFADER", labelBelow: true)
+    }
+
+    private func place(_ pad: Int, _ ctl: Ctl?, hand: Int) -> NSPoint {
+        if pad >= 0, let h = hits.first(where: { $0.pad == pad }) { return NSPoint(x: h.rect.midX, y: h.rect.midY) }
+        if let c = ctl, let h = hits.first(where: { $0.ctl == c && $0.pad < 0 }) { return NSPoint(x: h.rect.midX, y: h.rect.midY) }
+        return NSPoint(x: hand == 0 ? 262 : 1037, y: 700)          // resting below the pads
+    }
+    private func drawFingers(_ ctx: CGContext) {
+        guard let list = fingers?(), !list.isEmpty else { return }
+        ctx.saveGState()
+        ctx.clip(to: CGRect(x: 0, y: 0, width: 1218, height: 660))
+        for f in list {
+            let a = place(f.fromPad, f.fromCtl, hand: f.hand), b = place(f.toPad, f.toCtl, hand: f.hand)
+            let e = f.k * f.k * (3 - 2 * f.k)
+            let p = NSPoint(x: a.x + (b.x - a.x) * e, y: a.y + (b.y - a.y) * e + (f.down ? 0 : -6))
+            // a finger from below: the tip on the control, the rest towards the player
+            let lean: CGFloat = f.hand == 0 ? -10 : 10
+            let body = NSBezierPath()
+            let w: CGFloat = 38
+            body.move(to: NSPoint(x: p.x - w / 2, y: p.y))
+            body.appendArc(withCenter: p, radius: w / 2, startAngle: 180, endAngle: 360)
+            body.line(to: NSPoint(x: p.x + w / 2 + lean, y: p.y + 300)); body.line(to: NSPoint(x: p.x - w / 2 + lean, y: p.y + 300)); body.close()
+            NSGraphicsContext.saveGraphicsState()
+            let sh = NSShadow(); sh.shadowColor = NSColor.black.withAlphaComponent(f.down ? 0.35 : 0.6); sh.shadowBlurRadius = (f.down ? 5 : 14) * k; sh.shadowOffset = NSSize(width: 0, height: f.down ? -2 : -8); sh.set()
+            Theme.rgb(0xe3c2a6, 0.94).setFill(); body.fill()
+            NSGraphicsContext.restoreGraphicsState()
+            Theme.rgb(0xf3ddca, 0.9).setFill()
+            NSBezierPath(roundedRect: NSRect(x: p.x - 10, y: p.y - 12, width: 20, height: 22), xRadius: 9, yRadius: 9).fill()
+            if f.down { Theme.accent.setStroke(); let r = NSBezierPath(ovalIn: NSRect(x: p.x - 27, y: p.y - 27, width: 54, height: 54)); r.lineWidth = 3; r.stroke() }
+        }
+        ctx.restoreGState()
     }
 
     // MARK: parts
@@ -235,7 +270,7 @@ final class ControllerView: NSView {
             live = n == s.selected; word = "section \(n + 1)"; has = true
         case .none: has = false; word = i < 8 ? "no angle" : ""
         }
-        let dn = s.padsDown.contains(i)
+        let dn = s.padsDown.contains(i) || s.syncFlash
         let sel = selectedPad == i
         fill(r, dn ? Theme.rgb(0x2a6fc0) : (live ? Theme.rgb(0x1c4a80) : (next ? Theme.rgb(0x182c44) : Theme.rgb(0x222226))), radius: 7)
         if live || dn {
